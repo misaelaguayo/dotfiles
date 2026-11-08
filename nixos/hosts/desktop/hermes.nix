@@ -39,6 +39,10 @@ in
       top-p = 0.95;
       top-k = 20;
       min-p = 0.0;
+      # cap each response: a looping generation once ran 17k+ tokens for 25 minutes and stalled the agent loop
+      n-predict = 8192;
+      # Qwen's recommended guard against repetition loops in quantized models
+      presence-penalty = 1.5;
     };
   };
 

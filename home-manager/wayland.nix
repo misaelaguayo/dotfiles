@@ -320,6 +320,13 @@ in
           }
           (floatRule "pavucontrol-float" "^(pavucontrol)$")
           (floatRule "nm-editor-float" "^(nm-connection-editor)$")
+          # BeamNG.drive in windowed mode was tiled beside BeamNG.Earth's console (Ghostty) when started from
+          # Moonlight: fullscreen on its own
+          {
+            name = "beamng-fullscreen";
+            match.class = "^(BeamNG\\.drive|steam_app_284160)$";
+            fullscreen = true;
+          }
           {
             name = "suppress-maximize";
             match.class = ".*";

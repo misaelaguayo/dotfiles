@@ -22,5 +22,11 @@
     cargo-generate
     imagemagick
     rustup
+    discord
+    (sonobus.overrideAttrs (old: {
+      cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DCMAKE_CXX_STANDARD=17" ];
+    }))
+    hunk
+    pyright
   ];
 }
