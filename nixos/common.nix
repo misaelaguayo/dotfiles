@@ -42,6 +42,7 @@ in
   programs.fish.enable = true;
 
   home-manager.useGlobalPkgs = true;
+  home-manager.extraSpecialArgs = { inherit inputs; };
   home-manager.useUserPackages = true;
   home-manager.backupFileExtension = "hm-bak";
 

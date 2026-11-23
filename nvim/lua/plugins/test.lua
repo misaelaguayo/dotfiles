@@ -11,6 +11,7 @@ return {
             "nvim-treesitter/nvim-treesitter",
             "nsidorenco/neotest-vstest",
             "marilari88/neotest-vitest",
+            "rouge8/neotest-rust",
         },
         keys = {
             -- vitest
@@ -20,7 +21,7 @@ return {
                 function() require("neotest").run.run({ vim.fn.expand("%"), vitestCommand = "vitest --watch" }) end,
                 desc = "Run Watch File",
             },
-            -- C# (vstest)
+            -- Any adapter (C#, Rust, ...)
             { "<leader>tcr", run(), desc = "Run nearest test" },
             { "<leader>tcf", function() require("neotest").run.run(vim.fn.expand("%")) end, desc = "Run test file" },
             { "<leader>tcd", run({ strategy = "dap" }), desc = "Debug nearest test" },
@@ -43,6 +44,8 @@ return {
                         vitest_args = { "--mode", "local-backend" },
                     }),
                     require("neotest-vstest"),
+                    -- Runs tests with cargo-nextest, which must be on PATH (e.g. the project devShell)
+                    require("neotest-rust"),
                 },
             })
         end,

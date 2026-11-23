@@ -399,7 +399,8 @@
         "home-manager": "home-manager_2",
         "nixpkgs": "nixpkgs_2",
         "rex": "rex",
-        "stylix": "stylix"
+        "stylix": "stylix",
+        "terminal-browser": "terminal-browser"
       }
     },
     "stylix": {
@@ -449,6 +450,19 @@
         "ref": "future-26.11",
         "repo": "default",
         "type": "github"
+      }
+    },
+    "terminal-browser": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795580606,
+        "narHash": "sha256-QCIhjKl8YPkyZ2Up4Xgx0LMje9QpzEFQFAfmvx1uP1Q=",
+        "type": "tarball",
+        "url": "https://github.com/zenbu-labs/terminal-browser/releases/latest/download/terminal-browser-linux-x64.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/zenbu-labs/terminal-browser/releases/latest/download/terminal-browser-linux-x64.tar.gz"
       }
     },
     "tinted-kitty": {

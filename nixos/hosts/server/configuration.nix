@@ -444,6 +444,8 @@
         32412 # plex gdm discovery
         32413 # plex gdm discovery
         32414 # plex gdm discovery
+        32469 # plex dlna
+        4002 # govee2mqtt
       ];
       # mosh
       allowedUDPPortRanges = [
