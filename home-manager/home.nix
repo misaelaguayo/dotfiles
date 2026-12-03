@@ -2,6 +2,7 @@
   config,
   pkgs,
   lib,
+  inputs,
   ...
 }:
 
@@ -44,6 +45,11 @@
   home.packages =
     with pkgs;
     [
+      (import ./terminal-browser.nix {
+        inherit pkgs;
+        src = inputs.terminal-browser-darwin;
+      })
+      hunk
       nerd-fonts.hack
       docker
       docker-compose

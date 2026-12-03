@@ -30,6 +30,11 @@
       url = "https://github.com/zenbu-labs/terminal-browser/releases/download/v0.19.0/terminal-browser-linux-x64.tar.gz";
       flake = false;
     };
+
+    terminal-browser-darwin = {
+      url = "https://github.com/zenbu-labs/terminal-browser/releases/download/v0.16.6/terminal-browser-darwin-arm64.tar.gz";
+      flake = false;
+    };
   };
 
   outputs =
@@ -66,6 +71,7 @@
             username:
             home-manager.lib.homeManagerConfiguration {
               pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+              extraSpecialArgs = { inherit inputs; };
               modules = [
                 stylix.homeModules.stylix
                 ./theme.nix
