@@ -27,7 +27,7 @@
     };
 
     terminal-browser = {
-      url = "https://github.com/zenbu-labs/terminal-browser/releases/latest/download/terminal-browser-linux-x64.tar.gz";
+      url = "https://github.com/zenbu-labs/terminal-browser/releases/download/v0.19.0/terminal-browser-linux-x64.tar.gz";
       flake = false;
     };
   };
