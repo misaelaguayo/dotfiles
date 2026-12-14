@@ -27,7 +27,11 @@ token() {
     return
   fi
   [[ -r $HABIT_SECRET ]] || die "can't read $HABIT_SECRET (set NTFY_TOKEN)"
-  grep -m1 '^NTFY_TOKEN=' "$HABIT_SECRET" | cut -d= -f2- | tr -d "'\""
+  # take just the tk_ token so stray quotes or characters around it don't matter
+  local tok
+  tok=$(grep -m1 '^NTFY_TOKEN=' "$HABIT_SECRET" | grep -oE 'tk_[a-z0-9]{29}' || true)
+  [[ -n $tok ]] || die "no tk_ token on the NTFY_TOKEN line of $HABIT_SECRET"
+  echo "$tok"
 }
 
 # Week number (1-based) of a date, counted from the start line in tasks.tsv.
