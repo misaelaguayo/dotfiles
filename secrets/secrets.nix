@@ -20,4 +20,9 @@ in
     misael
     missileserv
   ];
+
+  "ntfy.age".publicKeys = [
+    misael
+    missileserv
+  ];
 }

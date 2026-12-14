@@ -13,6 +13,8 @@
     ./hardware-configuration.nix
     ./forgejo.nix
     ./rex.nix
+    ./ntfy.nix
+    ./habit.nix
   ];
 
   hardware.bluetooth.enable = true;
