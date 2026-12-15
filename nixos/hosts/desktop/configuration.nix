@@ -81,7 +81,9 @@ let
   # BeamNG.Earth from source: upstream's dev branch (~/Projects/BeamNG.Earth-dev, branch local/dev; its own .venv and
   # Rust kernels, rebuilt with tools/build_native.py after a pull), started through its launcher (mod install, server, the native game)
   beamngEarthDev = pkgs.writeShellScriptBin "beamng-earth-dev" ''
-    ${pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (k: v: "export ${k}=${v}\n") (bneEnv // bneLauncherEnv))}
+    ${pkgs.lib.concatStrings (
+      pkgs.lib.mapAttrsToList (k: v: "export ${k}=${v}\n") (bneEnv // bneLauncherEnv)
+    )}
     cd /home/misael/Projects/BeamNG.Earth-dev
     exec .venv/bin/python launcher.py "$@"
   '';
@@ -398,6 +400,7 @@ in
         47989 # sunshine http
         47990 # sunshine web ui
         48010 # sunshine rtsp
+        5199 # bonsai
       ];
       allowedUDPPorts = [
         5353 # avahi mdns

@@ -15,6 +15,7 @@
     ./rex.nix
     ./ntfy.nix
     ./habit.nix
+    ./yamadori-telemetry.nix
   ];
 
   hardware.bluetooth.enable = true;
