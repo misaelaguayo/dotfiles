@@ -29,7 +29,7 @@ db.exec(`
 const insert = db.prepare('INSERT INTO events (received, install, session, name, t, props) VALUES (?, ?, ?, ?, ?, ?)');
 
 const NAMES = new Set(['session_start', 'session_end', 'day', 'milestone', 'money', 'mode_time', 'idle', 'speed', 'sleep', 'dead_end', 'order', 'error', 'migration', 'frame',
-  'action', 'pulse', 'dialog', 'warn', 'meeting']);
+  'action', 'pulse', 'dialog', 'warn', 'meeting', 'commission', 'flip']);
 const MAX_BODY = 512 * 1024, MAX_EVENTS = 500;
 // a crude global limit, so a broken or hostile client cannot fill the disk
 const PER_MINUTE = 600; let windowStart = 0, inWindow = 0;
