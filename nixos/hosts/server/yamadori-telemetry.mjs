@@ -3,6 +3,7 @@
 //
 //   POST /v1/events   {install, session, events: [{name, t, props}]}  → 204
 //   GET  /            the dashboard
+//   GET  /session?id= one session, event by event (the pulses as a minute-by-minute table)
 //   GET  /health      ok
 //
 // No IP addresses are stored or logged. Settings come from the environment: PORT (8790), DB (./events.db).
@@ -27,7 +28,8 @@ db.exec(`
 `);
 const insert = db.prepare('INSERT INTO events (received, install, session, name, t, props) VALUES (?, ?, ?, ?, ?, ?)');
 
-const NAMES = new Set(['session_start', 'session_end', 'day', 'milestone', 'money', 'mode_time', 'idle', 'speed', 'sleep', 'dead_end', 'order', 'error', 'migration', 'frame']);
+const NAMES = new Set(['session_start', 'session_end', 'day', 'milestone', 'money', 'mode_time', 'idle', 'speed', 'sleep', 'dead_end', 'order', 'error', 'migration', 'frame',
+  'action', 'pulse', 'dialog', 'warn', 'meeting']);
 const MAX_BODY = 512 * 1024, MAX_EVENTS = 500;
 // a crude global limit, so a broken or hostile client cannot fill the disk
 const PER_MINUTE = 600; let windowStart = 0, inWindow = 0;
@@ -54,6 +56,30 @@ const q = (sql, ...a) => db.prepare(sql).all(...a);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const table = (head, rows) => `<table><tr>${head.map((h) => `<th>${esc(h)}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>`;
 const median = (xs) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+const pct = (a, b) => `${b ? Math.round((a / b) * 100) : 0}%`;
+const mins = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+const clock = (m) => `${Math.floor(m / 60) % 24}:${String(m % 60).padStart(2, '0')}`;
+const STYLE = `<style>body{font:14px system-ui;margin:24px;max-width:1300px;color:#222}h2{margin-top:28px;font-size:16px}table{border-collapse:collapse}
+td,th{border-bottom:1px solid #ddd;padding:3px 12px 3px 0;text-align:left;vertical-align:top}.big{font-size:28px;font-weight:600;margin-right:32px}
+.muted{color:#888}.props{font:12px ui-monospace,monospace;color:#555;max-width:700px;word-break:break-word}tr.bored td{background:#fff4e0}tr.away td{color:#aaa}</style>`;
+
+/** Boredom signs from the pulses (one a minute in a garden or the wild), for all sessions or one. */
+function boredom(where = '', ...args) {
+  const p = q(`SELECT props FROM events WHERE name = 'pulse' ${where}`, ...args).map((r) => JSON.parse(r.props));
+  const on = p.filter((x) => x.focused);
+  const idleMin = on.filter((x) => x.actions === 0).length, noInput = on.filter((x) => x.clicks + x.keys + x.wheels === 0).length;
+  const nothing = on.filter((x) => x.nothing).length, waiting = on.filter((x) => x.nothing && x.actions === 0).length;
+  const fast = on.filter((x) => x.speed === 2).length, paused = on.filter((x) => x.speed === 0).length;
+  const rapid = on.reduce((a, x) => a + x.rapid, 0), warns = on.reduce((a, x) => a + x.warns, 0);
+  const apm = median(on.map((x) => x.actions)), cpm = median(on.map((x) => x.clicks));
+  const scenes = new Map(); for (const x of on) scenes.set(x.scene, (scenes.get(x.scene) ?? 0) + 1);
+  const todo = new Map(); for (const x of on) for (const [k, v] of Object.entries(x.todo ?? {})) todo.set(k, (todo.get(k) ?? 0) + v);
+  return `<p><span class="big">${on.length}</span> focused minutes · <span class="big">${pct(idleMin, on.length)}</span> with no action · <span class="big">${pct(waiting, on.length)}</span> waiting with nothing to do</p>
+<p>Median per minute: ${apm} actions, ${cpm} clicks · no input at all: ${pct(noInput, on.length)} · nothing on any To do list: ${pct(nothing, on.length)} ·
+fast-forward: ${pct(fast, on.length)} · paused: ${pct(paused, on.length)} · rapid-click bursts: ${rapid} · warnings shown: ${warns} · minutes in the background: ${p.length - on.length}</p>
+${table(['Scene (focused minutes)', 'Minutes', 'Share'], [...scenes].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => [k, v, pct(v, on.length)]))}
+<h2>To do jobs waiting (job-minutes)</h2>${table(['Job', 'Tree-minutes waiting'], [...todo].sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, v]))}`;
+}
 
 function dashboard() {
   const daily = q(`SELECT date(received / 1000, 'unixepoch') AS d, COUNT(DISTINCT install) AS n FROM events GROUP BY d ORDER BY d DESC LIMIT 30`);
@@ -70,12 +96,24 @@ function dashboard() {
   const quits = q(`SELECT json_extract(props, '$.mode') || ' / ' || json_extract(props, '$.view') || COALESCE(' / ' || json_extract(props, '$.dialog'), '') AS w, COUNT(*) AS n
                    FROM events WHERE name = 'session_end' GROUP BY w ORDER BY n DESC LIMIT 10`);
   const deadEnds = q(`SELECT json_extract(props, '$.kind') AS k, COUNT(DISTINCT install) AS n FROM events WHERE name = 'dead_end' GROUP BY k ORDER BY n DESC`);
+  const actions = q(`SELECT json_extract(props, '$.tool') AS t, SUM(json_extract(props, '$.count')) AS n, COUNT(DISTINCT session) AS s FROM events WHERE name = 'action' GROUP BY t ORDER BY n DESC`);
+  const warns = q(`SELECT json_extract(props, '$.text') AS t, SUM(json_extract(props, '$.count')) AS n, COUNT(DISTINCT session) AS s FROM events WHERE name = 'warn' GROUP BY t ORDER BY n DESC LIMIT 25`);
+  const dialogs = q(`SELECT json_extract(props, '$.title') AS t, COUNT(*) AS n, SUM(json_extract(props, '$.seconds')) AS s FROM events WHERE name = 'dialog' GROUP BY t ORDER BY n DESC LIMIT 25`);
+  const dlgSecs = (t) => q(`SELECT json_extract(props, '$.seconds') AS s FROM events WHERE name = 'dialog' AND json_extract(props, '$.title') = ?`, t).map((r) => r.s);
+  const wakes = q(`SELECT COALESCE(NULLIF(json_extract(props, '$.woke'), ''), '(slept through)') AS w, COUNT(*) AS n, ROUND(AVG(json_extract(props, '$.slept')), 1) AS slept, ROUND(AVG(json_extract(props, '$.nights')), 1) AS asked
+                   FROM events WHERE name = 'sleep' GROUP BY w ORDER BY n DESC`);
+  const meetings = q(`SELECT json_extract(props, '$.activity') AS a, COUNT(*) AS n FROM events WHERE name = 'meeting' GROUP BY a ORDER BY n DESC`);
+  const sessions = q(`SELECT session, MIN(received) AS r0, (MAX(t) - MIN(t)) / 1000 AS secs, COUNT(*) AS n,
+                       MAX(CASE WHEN name = 'session_start' THEN json_extract(props, '$.version') || ' ' || json_extract(props, '$.platform') END) AS v,
+                       SUM(CASE WHEN name = 'action' THEN json_extract(props, '$.count') ELSE 0 END) AS acts
+                       FROM events GROUP BY session ORDER BY MAX(received) DESC LIMIT 25`);
   const frames = q(`SELECT json_extract(props, '$.scene') AS s, ROUND(AVG(json_extract(props, '$.p50')), 1) AS p50, ROUND(AVG(json_extract(props, '$.p95')), 1) AS p95, COUNT(*) AS n
                     FROM events WHERE name = 'frame' GROUP BY s ORDER BY p95 DESC`);
   return `<!doctype html><meta charset="utf-8"><title>Yamadori telemetry</title>
-<style>body{font:14px system-ui;margin:24px;max-width:1100px;color:#222}h2{margin-top:28px;font-size:16px}table{border-collapse:collapse}
-td,th{border-bottom:1px solid #ddd;padding:3px 12px 3px 0;text-align:left}.big{font-size:28px;font-weight:600;margin-right:32px}</style>
+${STYLE}
 <h1>Yamadori telemetry</h1>
+<h2>Recent sessions</h2>${sessionsTable(sessions)}
+<h2>Boredom (from the minute pulses)</h2>${boredom()}
 <p><span class="big">${installs}</span> installs · <span class="big">${lengths.length}</span> sessions · median session <span class="big">${Math.round(median(lengths) / 60)} min</span></p>
 <p>Fast-forward share of time: ${spAll ? Math.round(((sp[2] ?? 0) / spAll) * 100) : 0}% (speed 2) · ${spAll ? Math.round(((sp[0] ?? 0) / spAll) * 100) : 0}% paused</p>
 <h2>Daily active installs</h2>${table(['Day', 'Installs'], daily.map((r) => [r.d, r.n]))}
@@ -83,10 +121,39 @@ td,th{border-bottom:1px solid #ddd;padding:3px 12px 3px 0;text-align:left}.big{f
 <h2>Money over game time (per 28-day season)</h2>${table(['Game day', 'Average money', 'Installs'], money.map((r) => [r.d, r.m, r.n]))}
 <h2>Time per mode</h2>${table(['Mode / view', 'Hours'], modes.map((r) => [r.m, (r.s / 3600).toFixed(1)]))}
 <h2>Where sessions end</h2>${table(['Mode / view / dialog', 'Sessions'], quits.map((r) => [r.w, r.n]))}
+<h2>Actions</h2>${table(['Tool / action', 'Uses', 'Sessions'], actions.map((r) => [r.t, r.n, r.s]))}
+<h2>Warnings shown (things refused or going wrong)</h2>${table(['Warning', 'Times', 'Sessions'], warns.map((r) => [r.t, r.n, r.s]))}
+<h2>Dialogs</h2>${table(['Dialog', 'Opened', 'Median seconds open', 'Total minutes'], dialogs.map((r) => [r.t, r.n, median(dlgSecs(r.t)), (r.s / 60).toFixed(1)]))}
+<h2>Sleep</h2>${table(['Woke because', 'Sleeps', 'Nights slept (avg)', 'Nights asked (avg)'], wakes.map((r) => [r.w, r.n, r.slept, r.asked]))}
+<h2>Club meetings</h2>${table(['Activity', 'Times'], meetings.map((r) => [r.a, r.n]))}
 <h2>Dead ends</h2>${table(['Kind', 'Installs'], deadEnds.map((r) => [r.k, r.n]))}
 <h2>Top errors</h2>${table(['Message', 'Count', 'Installs'], errors.map((r) => [r.m, r.n, r.i]))}
 <h2>Frame times (ms)</h2>${table(['Scene', 'p50', 'p95', 'Reports'], frames.map((r) => [r.s, r.p50, r.p95, r.n]))}
 <h2>Versions</h2>${table(['Version', 'Platform', 'Installs'], versions.map((r) => [r.v, r.p, r.n]))}`;
+}
+
+function sessionsTable(rows) {
+  return `<table><tr><th>Started</th><th>Length</th><th>Version</th><th>Events</th><th>Actions</th><th></th></tr>${rows.map((r) => `<tr><td>${esc(new Date(r.r0).toLocaleString('sv-SE'))}</td><td>${mins(r.secs)}</td><td>${esc(r.v ?? '')}</td><td>${r.n}</td><td>${r.acts}</td><td><a href="session?id=${encodeURIComponent(r.session)}">open</a></td></tr>`).join('')}</table>`;
+}
+
+/** One session: its summary, boredom signs, the pulses minute by minute, and every other event in order. */
+function sessionPage(id) {
+  const ev = q(`SELECT name, t, received, props FROM events WHERE session = ? ORDER BY t, id`, id);
+  if (!ev.length) return null;
+  const t0 = ev[0].t, at = (t) => mins(Math.max(0, (t - t0) / 1000));
+  const start = ev.find((e) => e.name === 'session_start'), end = ev.find((e) => e.name === 'session_end');
+  const pulses = ev.filter((e) => e.name === 'pulse').map((e) => ({ t: e.t, ...JSON.parse(e.props) }));
+  const others = ev.filter((e) => e.name !== 'pulse' && e.name !== 'frame');
+  const todo = (o) => Object.entries(o ?? {}).map(([k, v]) => `${k}${v > 1 ? '×' + v : ''}`).join(' ');
+  const prow = (p) => `<tr class="${!p.focused ? 'away' : p.actions === 0 && p.nothing ? 'bored' : ''}"><td>${at(p.t)}</td><td>${esc(p.scene)}</td><td>${esc(p.tool)}</td><td>${p.speed}</td><td>${p.day} · ${clock(p.clock)}</td><td>${p.clicks}${p.rapid ? ' (' + p.rapid + ' rapid)' : ''}</td><td>${p.drags}</td><td>${p.keys}</td><td>${p.actions}</td><td>${p.toolSwitches}</td><td>${p.warns}</td><td>${esc(todo(p.todo))}${p.nothing ? ' <b>nothing to do</b>' : ''}</td><td>${p.money}</td></tr>`;
+  return `<!doctype html><meta charset="utf-8"><title>Session ${esc(id.slice(0, 8))}</title>${STYLE}
+<p><a href="./">← all sessions</a></p><h1>Session ${esc(id.slice(0, 8))}</h1>
+<p>${esc(new Date(ev[0].received).toLocaleString('sv-SE'))} · ${start ? esc(JSON.parse(start.props).version + ' ' + JSON.parse(start.props).platform) : 'no session_start'} · ${mins((ev[ev.length - 1].t - t0) / 1000)} long · ${ev.length} events</p>
+${end ? `<p class="props">session_end: ${esc(end.props)}</p>` : '<p class="muted">No session_end (still running, or it crashed).</p>'}
+<h2>Boredom</h2>${boredom('AND session = ?', id)}
+<h2>Minute by minute</h2><p class="muted">Orange: a focused minute with no action and nothing to do. Grey: the window was in the background.</p>
+<table><tr><th>At</th><th>Scene</th><th>Tool</th><th>Speed</th><th>Game day · clock</th><th>Clicks</th><th>Drags</th><th>Keys</th><th>Actions</th><th>Tool switches</th><th>Warnings</th><th>To do</th><th>Money</th></tr>${pulses.map(prow).join('')}</table>
+<h2>Events</h2><table><tr><th>At</th><th>Event</th><th>Fields</th></tr>${others.map((e) => `<tr><td>${at(e.t)}</td><td>${esc(e.name)}</td><td class="props">${esc(e.props)}</td></tr>`).join('')}</table>`;
 }
 
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
@@ -97,6 +164,14 @@ http.createServer((req, res) => {
     let size = 0; const chunks = [];
     req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { res.writeHead(413, cors).end(); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { if (size <= MAX_BODY) res.writeHead(accept(Buffer.concat(chunks).toString('utf8')), cors).end(); });
+    return;
+  }
+  if (req.method === 'GET' && path === '/session') {
+    try {
+      const sid = new URL(req.url ?? '/', 'http://x').searchParams.get('id') ?? '';
+      const html = id(sid) ? sessionPage(sid) : null;
+      if (html) res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html); else res.writeHead(404).end('no such session');
+    } catch (err) { console.error('session page failed:', err.message); res.writeHead(500).end(); }
     return;
   }
   if (req.method === 'GET' && path === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok'); return; }
