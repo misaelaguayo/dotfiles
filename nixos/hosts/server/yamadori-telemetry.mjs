@@ -28,8 +28,9 @@ db.exec(`
 `);
 const insert = db.prepare('INSERT INTO events (received, install, session, name, t, props) VALUES (?, ?, ?, ?, ?, ?)');
 
-const NAMES = new Set(['session_start', 'session_end', 'day', 'milestone', 'money', 'mode_time', 'idle', 'speed', 'sleep', 'dead_end', 'order', 'error', 'migration', 'frame',
-  'action', 'pulse', 'dialog', 'warn', 'meeting', 'commission', 'flip']);
+// Any event name the game sends is stored, so a new event or field needs no change here: the pages below show
+// events and fields they don't know about as they come (the event list, "Every event", the extra columns).
+const NAME = /^[a-z][a-z0-9_]{0,39}$/;
 const MAX_BODY = 512 * 1024, MAX_EVENTS = 500;
 // a crude global limit, so a broken or hostile client cannot fill the disk
 const PER_MINUTE = 600; let windowStart = 0, inWindow = 0;
@@ -44,7 +45,7 @@ function accept(body) {
   db.exec('BEGIN');
   try {
     for (const e of b.events) {
-      if (!e || !NAMES.has(e.name) || typeof e.t !== 'number' || typeof e.props !== 'object' || e.props === null) continue;
+      if (!e || typeof e.name !== 'string' || !NAME.test(e.name) || typeof e.t !== 'number' || typeof e.props !== 'object' || e.props === null) continue;
       insert.run(now, b.install, b.session, e.name, Math.round(e.t), JSON.stringify(e.props).slice(0, 8000));
     }
     db.exec('COMMIT');
@@ -110,6 +111,8 @@ function dashboard() {
                        SUM(CASE WHEN name = 'frame' THEN COALESCE(json_extract(props, '$.slow'), 0) ELSE 0 END) AS slow,
                        SUM(CASE WHEN name = 'error' THEN 1 ELSE 0 END) AS errs
                        FROM events GROUP BY session ORDER BY MAX(received) DESC LIMIT 25`);
+  const kinds = q(`SELECT name, COUNT(*) AS n, COUNT(DISTINCT session) AS s, MAX(received) AS last,
+                   (SELECT props FROM events e2 WHERE e2.name = events.name ORDER BY id DESC LIMIT 1) AS ex FROM events GROUP BY name ORDER BY last DESC`);
   const frames = q(`SELECT json_extract(props, '$.scene') AS s, ROUND(AVG(json_extract(props, '$.p50')), 1) AS p50, ROUND(AVG(json_extract(props, '$.p95')), 1) AS p95, COUNT(*) AS n
                     FROM events WHERE name = 'frame' GROUP BY s ORDER BY p95 DESC`);
   return `<!doctype html><meta charset="utf-8"><title>Yamadori telemetry</title>
@@ -132,6 +135,8 @@ ${STYLE}
 <h2>Dead ends</h2>${table(['Kind', 'Installs'], deadEnds.map((r) => [r.k, r.n]))}
 <h2>Top errors</h2>${table(['Message', 'Count', 'Installs'], errors.map((r) => [r.m, r.n, r.i]))}
 <h2>Frame times (ms)</h2>${table(['Scene', 'p50', 'p95', 'Reports'], frames.map((r) => [r.s, r.p50, r.p95, r.n]))}
+<h2>Every event</h2><p class="muted">Every kind of event received, newest first, with its latest fields. New kinds from the game show up here as they arrive.</p>
+<table><tr><th>Event</th><th>Count</th><th>Sessions</th><th>Last received</th><th>Latest fields</th></tr>${kinds.map((r) => `<tr><td>${esc(r.name)}</td><td>${r.n}</td><td>${r.s}</td><td>${esc(new Date(r.last).toLocaleString('sv-SE'))}</td><td class="props">${esc(r.ex)}</td></tr>`).join('')}</table>
 <h2>Versions</h2>${table(['Version', 'Platform', 'Installs'], versions.map((r) => [r.v, r.p, r.n]))}`;
 }
 
@@ -150,19 +155,27 @@ function sessionPage(id) {
   const frames = ev.filter((e) => e.name === 'frame').map((e) => ({ t: e.t, ...JSON.parse(e.props) }));
   const sp = start ? JSON.parse(start.props) : {};
   const ms = (v, bad) => v == null ? '' : `<span${v > bad ? ' class="warn"' : ''}>${v}</span>`;
-  const frow = (f) => `<tr><td>${at(f.t)}</td><td>${esc(f.scene)}</td><td>${f.frames ?? ''}</td><td>${ms(f.p50, 20)}</td><td>${ms(f.p95, 25)}</td><td>${ms(f.max, 100)}</td><td>${ms(f.slow, 0)}</td><td>${ms(f.work50, 8)}</td><td>${ms(f.work95, 14)}</td><td>${f.calls ?? ''}</td><td>${f.tris != null ? Math.round(f.tris / 1000) + 'k' : ''}</td></tr>`;
+  // thresholds for the fields known today (red when over); any other field is shown as it comes
+  const BAD = { p50: 20, p95: 25, max: 100, slow: 0, work50: 8, work95: 14 };
+  const LABEL = { frames: 'Frames', p50: 'Gap p50', p95: 'Gap p95', max: 'Longest', slow: 'Hitches', work50: 'Work p50', work95: 'Work p95', calls: 'Draw calls', tris: 'Triangles' };
+  const fcols = [...new Set(frames.flatMap((f) => Object.keys(f)))].filter((k) => k !== 't' && k !== 'scene');
+  const cell = (k, v) => v == null ? '' : k === 'tris' && typeof v === 'number' ? Math.round(v / 1000) + 'k' : k in BAD ? ms(v, BAD[k]) : esc(typeof v === 'object' ? JSON.stringify(v) : String(v));
+  const frow = (f) => `<tr><td>${at(f.t)}</td><td>${esc(f.scene)}</td>${fcols.map((k) => `<td>${cell(k, f[k])}</td>`).join('')}</tr>`;
+  // pulse fields the minute table has no column for (added by the game later) go in a last column
+  const PULSE = new Set(['t', 'seconds', 'scene', 'tool', 'speed', 'day', 'clock', 'season', 'pace', 'focused', 'money', 'trees', 'todo', 'nothing', 'clicks', 'rapid', 'drags', 'keys', 'wheels', 'actions', 'toolSwitches', 'warns', 'messages', 'onScreen']);
+  const extra = (p) => esc(Object.entries(p).filter(([k]) => !PULSE.has(k)).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · '));
   const todo = (o) => Object.entries(o ?? {}).map(([k, v]) => `${k}${v > 1 ? '×' + v : ''}`).join(' ');
-  const prow = (p) => `<tr class="${!p.focused ? 'away' : p.actions === 0 && p.nothing ? 'bored' : ''}"><td>${at(p.t)}</td><td>${esc(p.scene)}</td><td>${esc(p.tool)}</td><td>${p.speed}</td><td>${p.day} · ${clock(p.clock)}</td><td>${p.clicks}${p.rapid ? ' (' + p.rapid + ' rapid)' : ''}</td><td>${p.drags}</td><td>${p.keys}</td><td>${p.actions}</td><td>${p.toolSwitches}</td><td>${p.warns}</td><td>${esc(todo(p.todo))}${p.nothing ? ' <b>nothing to do</b>' : ''}</td><td>${p.money}</td></tr>`;
+  const prow = (p) => `<tr class="${!p.focused ? 'away' : p.actions === 0 && p.nothing ? 'bored' : ''}"><td>${at(p.t)}</td><td>${esc(p.scene)}</td><td>${esc(p.tool)}</td><td>${p.speed}</td><td>${p.day} · ${clock(p.clock)}</td><td>${p.clicks}${p.rapid ? ' (' + p.rapid + ' rapid)' : ''}</td><td>${p.drags}</td><td>${p.keys}</td><td>${p.actions}</td><td>${p.toolSwitches}</td><td>${p.warns}</td><td>${esc(todo(p.todo))}${p.nothing ? ' <b>nothing to do</b>' : ''}</td><td>${p.money}</td><td class="props">${extra(p)}</td></tr>`;
   return `<!doctype html><meta charset="utf-8"><title>Session ${esc(id.slice(0, 8))}</title>${STYLE}
 <p><a href="./">← all sessions</a></p><h1>Session ${esc(id.slice(0, 8))}</h1>
 <p>${esc(new Date(ev[0].received).toLocaleString('sv-SE'))} · ${start ? esc(JSON.parse(start.props).version + ' ' + JSON.parse(start.props).platform) : 'no session_start'} · ${mins((ev[ev.length - 1].t - t0) / 1000)} long · ${ev.length} events</p>
 ${end ? `<p class="props">session_end: ${esc(end.props)}</p>` : '<p class="muted">No session_end (still running, or it crashed).</p>'}
-${sp.gpu ? `<p class="props">GPU: ${esc(sp.gpu)} · pixel ratio ${esc(String(sp.dpr))} · window ${esc(String(sp.width))}×${esc(String(sp.height))}</p>` : ''}
+${start ? `<p class="props">session_start: ${esc(start.props)}</p>` : ''}
 <h2>Frame times (ms)</h2>${frames.length ? `<p class="muted">Gap: time between frames the player saw (16.7 is 60 fps). Work: CPU time to draw one. Hitches: frames over 50 ms. Red: worse than it should be.</p>
-<table><tr><th>At</th><th>Scene</th><th>Frames</th><th>Gap p50</th><th>Gap p95</th><th>Longest</th><th>Hitches</th><th>Work p50</th><th>Work p95</th><th>Draw calls</th><th>Triangles</th></tr>${frames.map(frow).join('')}</table>` : '<p class="muted">No frame reports.</p>'}
+<table><tr><th>At</th><th>Scene</th>${fcols.map((k) => `<th>${esc(LABEL[k] ?? k)}</th>`).join('')}</tr>${frames.map(frow).join('')}</table>` : '<p class="muted">No frame reports.</p>'}
 <h2>Boredom</h2>${boredom('AND session = ?', id)}
 <h2>Minute by minute</h2><p class="muted">Orange: a focused minute with no action and nothing to do. Grey: the window was in the background.</p>
-<table><tr><th>At</th><th>Scene</th><th>Tool</th><th>Speed</th><th>Game day · clock</th><th>Clicks</th><th>Drags</th><th>Keys</th><th>Actions</th><th>Tool switches</th><th>Warnings</th><th>To do</th><th>Money</th></tr>${pulses.map(prow).join('')}</table>
+<table><tr><th>At</th><th>Scene</th><th>Tool</th><th>Speed</th><th>Game day · clock</th><th>Clicks</th><th>Drags</th><th>Keys</th><th>Actions</th><th>Tool switches</th><th>Warnings</th><th>To do</th><th>Money</th><th>Other</th></tr>${pulses.map(prow).join('')}</table>
 <h2>Events</h2><table><tr><th>At</th><th>Event</th><th>Fields</th></tr>${others.map((e) => `<tr><td>${at(e.t)}</td><td>${esc(e.name)}</td><td class="props">${esc(e.props)}</td></tr>`).join('')}</table>`;
 }
 
