@@ -61,7 +61,7 @@ const mins = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart
 const clock = (m) => `${Math.floor(m / 60) % 24}:${String(m % 60).padStart(2, '0')}`;
 const STYLE = `<style>body{font:14px system-ui;margin:24px;max-width:1300px;color:#222}h2{margin-top:28px;font-size:16px}table{border-collapse:collapse}
 td,th{border-bottom:1px solid #ddd;padding:3px 12px 3px 0;text-align:left;vertical-align:top}.big{font-size:28px;font-weight:600;margin-right:32px}
-.muted{color:#888}.props{font:12px ui-monospace,monospace;color:#555;max-width:700px;word-break:break-word}tr.bored td{background:#fff4e0}tr.away td{color:#aaa}</style>`;
+.muted{color:#888}.props{font:12px ui-monospace,monospace;color:#555;max-width:700px;word-break:break-word}tr.bored td{background:#fff4e0}tr.away td{color:#aaa}.warn{color:#c0392b;font-weight:600}</style>`;
 
 /** Boredom signs from the pulses (one a minute in a garden or the wild), for all sessions or one. */
 function boredom(where = '', ...args) {
@@ -105,7 +105,10 @@ function dashboard() {
   const meetings = q(`SELECT json_extract(props, '$.activity') AS a, COUNT(*) AS n FROM events WHERE name = 'meeting' GROUP BY a ORDER BY n DESC`);
   const sessions = q(`SELECT session, MIN(received) AS r0, (MAX(t) - MIN(t)) / 1000 AS secs, COUNT(*) AS n,
                        MAX(CASE WHEN name = 'session_start' THEN json_extract(props, '$.version') || ' ' || json_extract(props, '$.platform') END) AS v,
-                       SUM(CASE WHEN name = 'action' THEN json_extract(props, '$.count') ELSE 0 END) AS acts
+                       SUM(CASE WHEN name = 'action' THEN json_extract(props, '$.count') ELSE 0 END) AS acts,
+                       MAX(CASE WHEN name = 'frame' THEN json_extract(props, '$.p95') END) AS p95,
+                       SUM(CASE WHEN name = 'frame' THEN COALESCE(json_extract(props, '$.slow'), 0) ELSE 0 END) AS slow,
+                       SUM(CASE WHEN name = 'error' THEN 1 ELSE 0 END) AS errs
                        FROM events GROUP BY session ORDER BY MAX(received) DESC LIMIT 25`);
   const frames = q(`SELECT json_extract(props, '$.scene') AS s, ROUND(AVG(json_extract(props, '$.p50')), 1) AS p50, ROUND(AVG(json_extract(props, '$.p95')), 1) AS p95, COUNT(*) AS n
                     FROM events WHERE name = 'frame' GROUP BY s ORDER BY p95 DESC`);
@@ -133,7 +136,7 @@ ${STYLE}
 }
 
 function sessionsTable(rows) {
-  return `<table><tr><th>Started</th><th>Length</th><th>Version</th><th>Events</th><th>Actions</th><th></th></tr>${rows.map((r) => `<tr><td>${esc(new Date(r.r0).toLocaleString('sv-SE'))}</td><td>${mins(r.secs)}</td><td>${esc(r.v ?? '')}</td><td>${r.n}</td><td>${r.acts}</td><td><a href="session?id=${encodeURIComponent(r.session)}">open</a></td></tr>`).join('')}</table>`;
+  return `<table><tr><th>Started</th><th>Length</th><th>Version</th><th>Events</th><th>Actions</th><th>Worst p95 frame</th><th>Hitches</th><th>Errors</th><th></th></tr>${rows.map((r) => `<tr><td>${esc(new Date(r.r0).toLocaleString('sv-SE'))}</td><td>${mins(r.secs)}</td><td>${esc(r.v ?? '')}</td><td>${r.n}</td><td>${r.acts}</td><td${r.p95 > 25 ? ' class="warn"' : ''}>${r.p95 == null ? '<span class="muted">none</span>' : r.p95 + ' ms'}</td><td${r.slow > 0 ? ' class="warn"' : ''}>${r.slow ?? 0}</td><td${r.errs > 0 ? ' class="warn"' : ''}>${r.errs}</td><td><a href="session?id=${encodeURIComponent(r.session)}">open</a></td></tr>`).join('')}</table>`;
 }
 
 /** One session: its summary, boredom signs, the pulses minute by minute, and every other event in order. */
@@ -144,12 +147,19 @@ function sessionPage(id) {
   const start = ev.find((e) => e.name === 'session_start'), end = ev.find((e) => e.name === 'session_end');
   const pulses = ev.filter((e) => e.name === 'pulse').map((e) => ({ t: e.t, ...JSON.parse(e.props) }));
   const others = ev.filter((e) => e.name !== 'pulse' && e.name !== 'frame');
+  const frames = ev.filter((e) => e.name === 'frame').map((e) => ({ t: e.t, ...JSON.parse(e.props) }));
+  const sp = start ? JSON.parse(start.props) : {};
+  const ms = (v, bad) => v == null ? '' : `<span${v > bad ? ' class="warn"' : ''}>${v}</span>`;
+  const frow = (f) => `<tr><td>${at(f.t)}</td><td>${esc(f.scene)}</td><td>${f.frames ?? ''}</td><td>${ms(f.p50, 20)}</td><td>${ms(f.p95, 25)}</td><td>${ms(f.max, 100)}</td><td>${ms(f.slow, 0)}</td><td>${ms(f.work50, 8)}</td><td>${ms(f.work95, 14)}</td><td>${f.calls ?? ''}</td><td>${f.tris != null ? Math.round(f.tris / 1000) + 'k' : ''}</td></tr>`;
   const todo = (o) => Object.entries(o ?? {}).map(([k, v]) => `${k}${v > 1 ? '×' + v : ''}`).join(' ');
   const prow = (p) => `<tr class="${!p.focused ? 'away' : p.actions === 0 && p.nothing ? 'bored' : ''}"><td>${at(p.t)}</td><td>${esc(p.scene)}</td><td>${esc(p.tool)}</td><td>${p.speed}</td><td>${p.day} · ${clock(p.clock)}</td><td>${p.clicks}${p.rapid ? ' (' + p.rapid + ' rapid)' : ''}</td><td>${p.drags}</td><td>${p.keys}</td><td>${p.actions}</td><td>${p.toolSwitches}</td><td>${p.warns}</td><td>${esc(todo(p.todo))}${p.nothing ? ' <b>nothing to do</b>' : ''}</td><td>${p.money}</td></tr>`;
   return `<!doctype html><meta charset="utf-8"><title>Session ${esc(id.slice(0, 8))}</title>${STYLE}
 <p><a href="./">← all sessions</a></p><h1>Session ${esc(id.slice(0, 8))}</h1>
 <p>${esc(new Date(ev[0].received).toLocaleString('sv-SE'))} · ${start ? esc(JSON.parse(start.props).version + ' ' + JSON.parse(start.props).platform) : 'no session_start'} · ${mins((ev[ev.length - 1].t - t0) / 1000)} long · ${ev.length} events</p>
 ${end ? `<p class="props">session_end: ${esc(end.props)}</p>` : '<p class="muted">No session_end (still running, or it crashed).</p>'}
+${sp.gpu ? `<p class="props">GPU: ${esc(sp.gpu)} · pixel ratio ${esc(String(sp.dpr))} · window ${esc(String(sp.width))}×${esc(String(sp.height))}</p>` : ''}
+<h2>Frame times (ms)</h2>${frames.length ? `<p class="muted">Gap: time between frames the player saw (16.7 is 60 fps). Work: CPU time to draw one. Hitches: frames over 50 ms. Red: worse than it should be.</p>
+<table><tr><th>At</th><th>Scene</th><th>Frames</th><th>Gap p50</th><th>Gap p95</th><th>Longest</th><th>Hitches</th><th>Work p50</th><th>Work p95</th><th>Draw calls</th><th>Triangles</th></tr>${frames.map(frow).join('')}</table>` : '<p class="muted">No frame reports.</p>'}
 <h2>Boredom</h2>${boredom('AND session = ?', id)}
 <h2>Minute by minute</h2><p class="muted">Orange: a focused minute with no action and nothing to do. Grey: the window was in the background.</p>
 <table><tr><th>At</th><th>Scene</th><th>Tool</th><th>Speed</th><th>Game day · clock</th><th>Clicks</th><th>Drags</th><th>Keys</th><th>Actions</th><th>Tool switches</th><th>Warnings</th><th>To do</th><th>Money</th></tr>${pulses.map(prow).join('')}</table>
