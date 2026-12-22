@@ -4,7 +4,8 @@
 //   POST /v1/events   {install, session, events: [{name, t, props}]}  → 204
 //   GET  /            the dashboard
 //   GET  /session?id= one session, event by event (the pulses as a minute-by-minute table)
-//   GET  /agents      the coding agents: success rate and mistakes over time (?agent= one agent)
+//   GET  /view/<name> a dashboard described as data: the latest `view` event of that name (see the views section)
+//   GET  /agents      the same as /view/agents
 //   GET  /health      ok
 //
 // No IP addresses are stored or logged. Settings come from the environment: PORT (8790), DB (./events.db).
@@ -122,7 +123,7 @@ function dashboard() {
   return `<!doctype html><meta charset="utf-8"><title>Yamadori telemetry</title>
 ${STYLE}
 <h1>Yamadori telemetry</h1>
-<p><a href="agents">Agents: success rate and mistakes →</a></p>
+${viewNames().map((r) => `<p><a href="view/${encodeURIComponent(r.n)}">${esc(r.t ?? r.n)} →</a></p>`).join('')}
 <h2>Recent sessions</h2>${sessionsTable(sessions)}
 <h2>Boredom (from the minute pulses)</h2>${boredom()}
 <p><span class="big">${installs}</span> installs · <span class="big">${lengths.length}</span> sessions · median session <span class="big">${Math.round(median(lengths) / 60)} min</span></p>
@@ -184,126 +185,124 @@ ${start ? `<p class="props">session_start: ${esc(start.props)}</p>` : ''}
 <h2>Events</h2><table><tr><th>At</th><th>Event</th><th>Fields</th></tr>${others.map((e) => `<tr><td>${at(e.t)}</td><td>${esc(e.name)}</td><td class="props">${esc(e.props)}</td></tr>`).join('')}</table>`;
 }
 
-/* ---------- /agents: how the coding agents do (agent_task and agent_mistake events, from scripts/agent-*.mjs) ---------- */
-// A task is clean when it was done and no mistake was logged against it (same agent, same task). The success rate is
-// the share of done tasks that were clean. Every chart runs on one real time axis spanning the data, with buckets sized
-// to the span (5 minutes for a few hours, an hour for a couple of days, days beyond: at most 40 buckets). Event time is the agent's clock (t).
-// Charts are inline SVG: nothing is loaded from outside.
+/* ---------- views: dashboards as data (GET /view/<name>) ---------- */
+// A view is an event named `view` sent by the agents' install, with props {name, title, intro, scope, filter, sections}.
+// The latest one for a name is the page, so a dashboard changes by sending a new view (scripts/publish-view.mjs in the
+// game repo), never by deploying. Sections are drawn from fixed chart types below, with every value escaped.
+//   scope: 'agents' (the agents' install), 'players' (everyone else) or 'all'. filter: a field to pick one value of (?<field>=).
+//   Each section: {type, title, note, event, where: {field: value}, unique: [fields] (keep the latest per key)} plus:
+//     stats    items: [{label, event, where, agg: 'count' | 'mean' | 'share', field, unique}]
+//     running  field (a 0/1 or number): its running mean over time, a point per event; tip: [fields]
+//     stack    by: field, counted per time bucket, the 7 commonest values coloured, the rest Other
+//     timeline by: field, one row per value, a dot per event; tip: [fields]
+//     bars     by: field, counted
+//     table    cols: [fields], limit
+//     text     text
+// An event's time is props.at when it is a number (a back-dated record), else the sender's clock.
 const KIND_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2']; // fixed order, never cycled
-const OTHER_COLOR = '#a0a0a0'; // the kinds past the seventh, folded together: neutral, not an eighth hue
+const OTHER_COLOR = '#a0a0a0'; // values past the seventh, folded together: neutral, not an eighth hue
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
-/** A bucket and a tick step for a time span: about 12-40 buckets and 6-10 ticks. */
-function timeScale(span) {
-  const steps = [5 * MIN, 15 * MIN, 30 * MIN, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
-  const bucket = steps.find((s) => span / s <= 40) ?? 7 * DAY, tick = steps.find((s) => span / s <= 9) ?? 7 * DAY;
-  return { bucket, tick };
-}
 const hhmm = (ms) => new Date(ms).toLocaleTimeString('sv-SE').slice(0, 5);
 const mmdd = (ms) => new Date(ms).toLocaleDateString('sv-SE').slice(5);
 const stamp = (ms) => new Date(ms).toLocaleString('sv-SE').slice(0, 16);
-/** Floor to a step in local time (so hour and day ticks fall on the clock). */
 const floorTo = (ms, step) => { const off = new Date(ms).getTimezoneOffset() * MIN; return Math.floor((ms - off) / step) * step + off; };
-function agentsPage(agent) {
-  const load = (name) => q(`SELECT received, t, props FROM events WHERE name = ? AND install = ? ORDER BY t`, name, AGENT_INSTALL)
-    .map((r) => ({ at: r.t || r.received, ...JSON.parse(r.props) }))
-    .filter((e) => !agent || e.agent === agent);
-  const allAgents = [...new Set(q(`SELECT DISTINCT json_extract(props, '$.agent') AS a FROM events WHERE install = ? AND name IN ('agent_task', 'agent_mistake')`, AGENT_INSTALL).map((r) => r.a).filter(Boolean))].sort();
-  const mistakes = load('agent_mistake'), tasks = load('agent_task');
-  const keyOf = (e) => `${e.agent}|${e.task ?? (e.issue ? '#' + e.issue : '')}`;
-  const against = new Map(); for (const m of mistakes) if (m.task || m.issue) against.set(keyOf(m), (against.get(keyOf(m)) ?? 0) + 1);
-  for (const t of tasks) { t.mistakes = Math.max(t.mistakes ?? 0, against.get(keyOf(t)) ?? 0); t.clean = t.outcome === 'done' && t.mistakes === 0; }
-  const done = tasks.filter((t) => t.outcome === 'done'), clean = done.filter((t) => t.clean);
+const show = (v) => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 
-  // the time axis: the data's span, padded a little, at least an hour
-  const times = [...mistakes, ...tasks].map((e) => e.at);
-  const lo0 = times.length ? Math.min(...times) : Date.now() - HOUR, hi0 = times.length ? Math.max(...times) : Date.now();
-  const pad = Math.max(5 * MIN, (hi0 - lo0) * 0.04), span0 = Math.max(HOUR, hi0 - lo0 + 2 * pad);
-  const { bucket, tick } = timeScale(span0);
+function viewPage(name, query) {
+  const row = q(`SELECT props FROM events WHERE name = 'view' AND install = ? AND json_extract(props, '$.name') = ? ORDER BY id DESC LIMIT 1`, AGENT_INSTALL, name)[0];
+  if (!row) return null;
+  const v = JSON.parse(row.props), sections = Array.isArray(v.sections) ? v.sections : [];
+  const scope = v.scope === 'players' ? `install != '${AGENT_INSTALL}'` : v.scope === 'all' ? '1' : `install = '${AGENT_INSTALL}'`;
+  const pick = v.filter && typeof v.filter === 'string' ? query.get(v.filter) : null;
+  const cache = new Map();
+  const events = (ev, where, unique) => {
+    const key = JSON.stringify([ev, where, unique]); if (cache.has(key)) return cache.get(key);
+    let rows = q(`SELECT received, t, props FROM events WHERE name = ? AND ${scope} ORDER BY t, id`, String(ev))
+      .map((r) => { const p = JSON.parse(r.props); return { ...p, at: typeof p.at === 'number' ? p.at : r.t || r.received }; })
+      .filter((e) => (!pick || show(e[v.filter]) === pick) && Object.entries(where ?? {}).every(([k, x]) => show(e[k]) === show(x)));
+    if (Array.isArray(unique) && unique.length) { const m = new Map(); for (const e of rows) m.set(unique.map((k) => show(e[k])).join('|'), e); rows = [...m.values()].sort((a, b) => a.at - b.at); }
+    cache.set(key, rows); return rows;
+  };
+  const of = (s) => events(s.event, s.where, s.unique);
+
+  // one time axis for the whole view: the span of every timed section's events, buckets sized to it (at most 40)
+  const timed = sections.filter((s) => ['running', 'stack', 'timeline'].includes(s.type)).flatMap((s) => of(s).map((e) => e.at));
+  const lo0 = timed.length ? Math.min(...timed) : Date.now() - HOUR, hi0 = timed.length ? Math.max(...timed) : Date.now();
+  const pad = Math.max(5 * MIN, (hi0 - lo0) * 0.04);
+  const steps = [5 * MIN, 15 * MIN, 30 * MIN, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
+  const span0 = Math.max(HOUR, hi0 - lo0 + 2 * pad), bucket = steps.find((s) => span0 / s <= 40) ?? 7 * DAY, tick = steps.find((s) => span0 / s <= 9) ?? 7 * DAY;
   const t0 = floorTo(lo0 - pad, bucket), t1 = Math.max(t0 + HOUR, floorTo(hi0 + pad, bucket) + bucket);
-  const W = 860, L = 44, R = 40, pw = W - L - R;
-  const X = (ms) => L + ((ms - t0) / (t1 - t0)) * pw;
+  const W = 860, R = 40;
   const multiDay = mmdd(t0) !== mmdd(t1 - 1);
   const tickLabel = (ms) => (tick >= DAY ? mmdd(ms) : multiDay && hhmm(ms) === '00:00' ? mmdd(ms) : hhmm(ms));
-  const ticks = []; for (let ms = floorTo(t0, tick) + (floorTo(t0, tick) < t0 ? tick : 0); ms <= t1; ms += tick) ticks.push(ms);
-  const axisX = (y) => ticks.map((ms) => `<line x1="${X(ms)}" x2="${X(ms)}" y1="${y}" y2="${y + 4}" stroke="#bbb"/><text x="${X(ms)}" y="${y + 16}" text-anchor="middle" class="tick">${tickLabel(ms)}</text>`).join('');
-  const gridY = (vals, fmt, y, T, H) => vals.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="tick">${fmt(v)}</text>`).join('');
+  const ticks = []; { const f = floorTo(t0, tick); for (let ms = f < t0 ? f + tick : f; ms <= t1; ms += tick) ticks.push(ms); }
   const bucketName = bucket >= DAY ? `${bucket / DAY} day` : bucket >= HOUR ? `${bucket / HOUR} hour` : `${bucket / MIN} minutes`;
+  const xs = (L) => (ms) => L + ((ms - t0) / (t1 - t0)) * (W - L - R);
+  const axis = (X, y, gridTop) => ticks.map((ms) => `${gridTop != null ? `<line x1="${X(ms)}" x2="${X(ms)}" y1="${gridTop}" y2="${y}" class="grid"/>` : ''}<line x1="${X(ms)}" x2="${X(ms)}" y1="${y}" y2="${y + 4}" stroke="#bbb"/><text x="${X(ms)}" y="${y + 16}" text-anchor="middle" class="tick">${tickLabel(ms)}</text>`).join('');
+  const gridY = (L, vals, fmt, y) => vals.map((val) => `<line x1="${L}" x2="${W - R}" y1="${y(val)}" y2="${y(val)}" class="grid"/><text x="${L - 6}" y="${y(val) + 4}" text-anchor="end" class="tick">${esc(fmt(val))}</text>`).join('');
+  const tipOf = (s, e) => esc([stamp(e.at), ...(Array.isArray(s.tip) ? s.tip : []).map((k) => show(e[k])).filter(Boolean)].join('\n'));
+  const palette = (vals) => { const n = new Map(); for (const x of vals) n.set(x, (n.get(x) ?? 0) + 1); const ranked = [...n].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]))).map(([k]) => k);
+    const shown = ranked.length > 7 ? [...ranked.slice(0, 7), 'other'] : ranked; return { n, ranked, shown, slot: (k) => (shown.includes(k) ? k : 'other'), color: (k) => (k === 'other' ? OTHER_COLOR : KIND_COLORS[shown.indexOf(k)]) }; };
+  const legend = (p) => `<div class="legend">${p.shown.map((k) => `<span class="key"><i style="background:${p.color(k)}"></i>${esc(k)}</span>`).join('')}</div>`;
+  const num = (x) => (typeof x === 'boolean' ? (x ? 1 : 0) : Number(x));
 
-  // kinds: the seven most common get their own colour, the rest are Other
-  const kindN = new Map(); for (const m of mistakes) kindN.set(m.kind, (kindN.get(m.kind) ?? 0) + 1);
-  const ranked = [...kindN].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => k);
-  const shown = ranked.length > 7 ? [...ranked.slice(0, 7), 'other'] : ranked;
-  const slot = (k) => (shown.includes(k) ? k : 'other');
-  const color = (k) => (k === 'other' ? OTHER_COLOR : KIND_COLORS[shown.indexOf(k)]);
-  const legend = `<div class="legend">${shown.map((k) => `<span class="key"><i style="background:${color(k)}"></i>${esc(k)}</span>`).join('')}</div>`;
-
-  // 1. success rate: the running share of done tasks that were clean, a point at each task as it finished
-  const H1 = 230, T1 = 12, P1 = H1 - T1 - 34, yR = (v) => T1 + P1 - v * P1;
-  let n = 0, c = 0; const run = done.map((t) => { n++; if (t.clean) c++; return { t, v: c / n, n, c }; });
-  const rateSvg = `<svg viewBox="0 0 ${W} ${H1}" width="${W}" height="${H1}" role="img" aria-label="Running success rate">
-    ${gridY([0, 0.25, 0.5, 0.75, 1], (v) => Math.round(v * 100) + '%', yR)}${axisX(T1 + P1)}
-    ${run.length > 1 ? `<polyline fill="none" stroke="${KIND_COLORS[0]}" stroke-width="2" stroke-linejoin="round" points="${run.map((p) => `${X(p.t.at)},${yR(p.v)}`).join(' ')}"/>` : ''}
-    ${run.map((p) => `<g><title>${stamp(p.t.at)} ${esc(p.t.agent)} ${esc(p.t.task)}: ${p.t.clean ? 'clean' : `${p.t.mistakes} mistake${p.t.mistakes === 1 ? '' : 's'}`}. ${esc(p.t.what ?? '')}\nRunning rate ${p.c} of ${p.n} (${pct(p.c, p.n)})</title>
-      <circle cx="${X(p.t.at)}" cy="${yR(p.v)}" r="12" fill="transparent"/>
-      <circle cx="${X(p.t.at)}" cy="${yR(p.v)}" r="5" fill="${p.t.clean ? KIND_COLORS[0] : '#fff'}" stroke="${KIND_COLORS[0]}" stroke-width="2"/></g>`).join('')}
-    ${run.length ? `<text x="${X(run[run.length - 1].t.at) + 9}" y="${yR(run[run.length - 1].v) + 4}" class="lbl">${pct(run[run.length - 1].c, run[run.length - 1].n)}</text>` : ''}
-  </svg><p class="muted small">Filled point: a clean task. Hollow: a task with mistakes. The line is the share clean so far.</p>`;
-
-  // 2. mistakes per bucket, stacked by kind (2px gaps between segments, rounded top)
-  const H2 = 220, T2 = 12, P2 = H2 - T2 - 34;
-  const nb = Math.round((t1 - t0) / bucket), per = Array.from({ length: nb }, () => new Map());
-  for (const m of mistakes) { const i = Math.min(nb - 1, Math.max(0, Math.floor((m.at - t0) / bucket))); per[i].set(slot(m.kind), (per[i].get(slot(m.kind)) ?? 0) + 1); }
-  const maxB = Math.max(1, ...per.map((cnt) => [...cnt.values()].reduce((a, b) => a + b, 0)));
-  const step = Math.max(1, Math.ceil(maxB / 4)), top = step * Math.ceil(maxB / step), yM = (v) => T2 + P2 - (v / top) * P2;
-  const bw = Math.max(3, (pw / nb) - 2);
-  const bars = per.map((cnt, i) => {
-    let acc = 0; const segs = shown.filter((k) => cnt.get(k)), x0 = X(t0 + i * bucket) + 1, out = [];
-    segs.forEach((k, j) => {
-      const v = cnt.get(k), y0 = yM(acc), y1 = yM(acc + v), h = Math.max(1, y0 - y1 - (j < segs.length - 1 ? 2 : 0)), r = j === segs.length - 1 ? Math.min(4, h / 2, bw / 2) : 0;
-      const d = `M${x0},${y0}V${y0 - h + r}${r ? `Q${x0},${y0 - h} ${x0 + r},${y0 - h}` : ''}H${x0 + bw - r}${r ? `Q${x0 + bw},${y0 - h} ${x0 + bw},${y0 - h + r}` : ''}V${y0}Z`;
-      out.push(`<path d="${d}" fill="${color(k)}"><title>${stamp(t0 + i * bucket)}–${hhmm(t0 + (i + 1) * bucket)}: ${v} ${esc(k)}</title></path>`); acc += v;
-    });
-    return out.join('');
-  }).join('');
-  const perSvg = `${legend}<svg viewBox="0 0 ${W} ${H2}" width="${W}" height="${H2}" role="img" aria-label="Mistakes over time by kind">
-    ${gridY(Array.from({ length: top / step + 1 }, (_, k) => k * step), String, yM)}${axisX(T2 + P2)}${bars}</svg>`;
-
-  // 3. every mistake on the timeline, one row per kind (all kinds, Other split out again here)
-  const rows = ranked, RH = 22, T3 = 6, H3 = T3 + rows.length * RH + 30, LW = 170;
-  const X3 = (ms) => LW + ((ms - t0) / (t1 - t0)) * (W - LW - R);
-  const axis3 = ticks.map((ms) => `<line x1="${X3(ms)}" x2="${X3(ms)}" y1="${T3}" y2="${T3 + rows.length * RH}" class="grid"/><text x="${X3(ms)}" y="${T3 + rows.length * RH + 16}" text-anchor="middle" class="tick">${tickLabel(ms)}</text>`).join('');
-  const dots = mistakes.map((m) => { const r = rows.indexOf(m.kind), cy = T3 + r * RH + RH / 2;
-    return `<g><title>${stamp(m.at)} · ${esc(m.agent)} · ${esc(m.kind)}${m.task || m.issue ? ` · ${esc(m.task ?? '#' + m.issue)}` : ''}\n${esc(m.what)}\nCaught by ${esc(m.caught)}</title>
-      <circle cx="${X3(m.at)}" cy="${cy}" r="10" fill="transparent"/><circle cx="${X3(m.at)}" cy="${cy}" r="5" fill="${color(slot(m.kind))}" stroke="#fff" stroke-width="2" fill-opacity="0.9"/></g>`; }).join('');
-  const timeline = `<svg viewBox="0 0 ${W} ${H3}" width="${W}" height="${H3}" role="img" aria-label="Every mistake over time">
-    ${rows.map((k, i) => `<text x="${LW - 8}" y="${T3 + i * RH + RH / 2 + 4}" text-anchor="end" class="tick">${esc(k)} (${kindN.get(k)})</text>`).join('')}${axis3}${dots}</svg>`;
-
-  // 4 and 5. totals: horizontal bars, one hue, value labels in text ink
-  const hbars = (entries, label) => {
-    const max = Math.max(1, ...entries.map((e) => e[1])), rowH = 24, h = entries.length * rowH + 8, lw = 170, bwid = 420;
-    return `<svg viewBox="0 0 ${lw + bwid + 60} ${h}" width="${lw + bwid + 60}" height="${h}" role="img" aria-label="${label}">${entries.map(([k, v], i) =>
-      `<g><title>${esc(k)}: ${v}</title><text x="${lw - 8}" y="${i * rowH + 18}" text-anchor="end" class="tick">${esc(k)}</text>
-       <rect x="${lw}" y="${i * rowH + 6}" width="${Math.max(2, (v / max) * bwid)}" height="14" rx="4" fill="${KIND_COLORS[0]}"/>
-       <text x="${lw + Math.max(2, (v / max) * bwid) + 6}" y="${i * rowH + 18}" class="lbl">${v}</text></g>`).join('')}</svg>`;
+  const draw = {
+    text: (s) => `<p>${esc(show(s.text))}</p>`,
+    stats: (s) => `<p>${(Array.isArray(s.items) ? s.items : []).map((it) => {
+      const es = events(it.event ?? s.event, it.where, it.unique), vals = es.map((e) => num(e[it.field])).filter((x) => Number.isFinite(x));
+      const val = it.agg === 'mean' ? (vals.length ? (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1) : '–') : it.agg === 'share' ? (vals.length ? pct(vals.filter(Boolean).length, vals.length) : '–') : es.length;
+      return `<span class="big">${esc(val)}</span> ${esc(show(it.label))}`; }).join(' · ')}</p>`,
+    running: (s) => {
+      const L = 44, X = xs(L), H = 230, T = 12, P = H - T - 34, y = (val) => T + P - val * P;
+      let n = 0, sum = 0; const pts = of(s).map((e) => { const val = num(e[s.field]); if (!Number.isFinite(val)) return null; n++; sum += val; return { e, val, r: sum / n, n }; }).filter(Boolean);
+      if (!pts.length) return '<p class="muted">Nothing logged yet.</p>';
+      const last = pts[pts.length - 1];
+      return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(show(s.title))}">${gridY(L, [0, 0.25, 0.5, 0.75, 1], (x) => Math.round(x * 100) + '%', y)}${axis(X, T + P)}
+        ${pts.length > 1 ? `<polyline fill="none" stroke="${KIND_COLORS[0]}" stroke-width="2" stroke-linejoin="round" points="${pts.map((p) => `${X(p.e.at)},${y(p.r)}`).join(' ')}"/>` : ''}
+        ${pts.map((p) => `<g><title>${tipOf(s, p.e)}\n${esc(s.field)}: ${p.val}; running ${Math.round(p.r * 100)}% of ${p.n}</title><circle cx="${X(p.e.at)}" cy="${y(p.r)}" r="12" fill="transparent"/><circle cx="${X(p.e.at)}" cy="${y(p.r)}" r="5" fill="${p.val ? KIND_COLORS[0] : '#fff'}" stroke="${KIND_COLORS[0]}" stroke-width="2"/></g>`).join('')}
+        <text x="${X(last.e.at) + 9}" y="${y(last.r) + 4}" class="lbl">${Math.round(last.r * 100)}%</text></svg>`;
+    },
+    stack: (s) => {
+      const es = of(s); if (!es.length) return '<p class="muted">Nothing logged yet.</p>';
+      const p = palette(es.map((e) => show(e[s.by]))), L = 44, X = xs(L), H = 220, T = 12, P = H - T - 34;
+      const nb = Math.round((t1 - t0) / bucket), per = Array.from({ length: nb }, () => new Map());
+      for (const e of es) { const i = Math.min(nb - 1, Math.max(0, Math.floor((e.at - t0) / bucket))), k = p.slot(show(e[s.by])); per[i].set(k, (per[i].get(k) ?? 0) + 1); }
+      const maxB = Math.max(1, ...per.map((c) => [...c.values()].reduce((a, b) => a + b, 0))), step = Math.max(1, Math.ceil(maxB / 4)), top = step * Math.ceil(maxB / step), y = (val) => T + P - (val / top) * P;
+      const bw = Math.max(3, (W - L - R) / nb - 2);
+      const bars = per.map((c, i) => { let acc = 0; const segs = p.shown.filter((k) => c.get(k)), x0 = X(t0 + i * bucket) + 1;
+        return segs.map((k, j) => { const val = c.get(k), y0 = y(acc), h = Math.max(1, y0 - y(acc + val) - (j < segs.length - 1 ? 2 : 0)), r = j === segs.length - 1 ? Math.min(4, h / 2, bw / 2) : 0; acc += val;
+          return `<path d="M${x0},${y0}V${y0 - h + r}${r ? `Q${x0},${y0 - h} ${x0 + r},${y0 - h}` : ''}H${x0 + bw - r}${r ? `Q${x0 + bw},${y0 - h} ${x0 + bw},${y0 - h + r}` : ''}V${y0}Z" fill="${p.color(k)}"><title>${stamp(t0 + i * bucket)}–${hhmm(t0 + (i + 1) * bucket)}: ${val} ${esc(k)}</title></path>`; }).join(''); }).join('');
+      return `<p class="muted small">Per ${bucketName}.</p>${legend(p)}<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(show(s.title))}">${gridY(L, Array.from({ length: top / step + 1 }, (_, k) => k * step), String, y)}${axis(X, T + P)}${bars}</svg>`;
+    },
+    timeline: (s) => {
+      const es = of(s); if (!es.length) return '<p class="muted">Nothing logged yet.</p>';
+      const p = palette(es.map((e) => show(e[s.by]))), rows = p.ranked, RH = 22, T = 6, LW = 180, X = xs(LW), H = T + rows.length * RH + 30;
+      return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(show(s.title))}">
+        ${rows.map((k, i) => `<text x="${LW - 8}" y="${T + i * RH + RH / 2 + 4}" text-anchor="end" class="tick">${esc(k)} (${p.n.get(k)})</text>`).join('')}${axis(X, T + rows.length * RH, T)}
+        ${es.map((e) => { const k = show(e[s.by]), cy = T + rows.indexOf(k) * RH + RH / 2; return `<g><title>${tipOf(s, e)}</title><circle cx="${X(e.at)}" cy="${cy}" r="10" fill="transparent"/><circle cx="${X(e.at)}" cy="${cy}" r="5" fill="${p.color(p.slot(k))}" stroke="#fff" stroke-width="2"/></g>`; }).join('')}</svg>`;
+    },
+    bars: (s) => {
+      const n = new Map(); for (const e of of(s)) n.set(show(e[s.by]), (n.get(show(e[s.by])) ?? 0) + 1);
+      const ent = [...n].sort((a, b) => b[1] - a[1]); if (!ent.length) return '<p class="muted">Nothing logged yet.</p>';
+      const max = Math.max(...ent.map((e) => e[1])), rowH = 24, h = ent.length * rowH + 8, lw = 180, bwid = 420;
+      return `<svg viewBox="0 0 ${lw + bwid + 60} ${h}" width="${lw + bwid + 60}" height="${h}" role="img" aria-label="${esc(show(s.title))}">${ent.map(([k, c], i) => `<g><title>${esc(k)}: ${c}</title><text x="${lw - 8}" y="${i * rowH + 18}" text-anchor="end" class="tick">${esc(k)}</text><rect x="${lw}" y="${i * rowH + 6}" width="${Math.max(2, (c / max) * bwid)}" height="14" rx="4" fill="${KIND_COLORS[0]}"/><text x="${lw + Math.max(2, (c / max) * bwid) + 6}" y="${i * rowH + 18}" class="lbl">${c}</text></g>`).join('')}</svg>`;
+    },
+    table: (s) => { const cols = Array.isArray(s.cols) ? s.cols : []; return table(['When', ...cols], [...of(s)].reverse().slice(0, Number(s.limit) || 50).map((e) => [stamp(e.at), ...cols.map((k) => show(e[k]))])); },
   };
-  const caughtN = new Map(); for (const m of mistakes) caughtN.set(m.caught, (caughtN.get(m.caught) ?? 0) + 1);
-
-  const filter = `<p>Agent: ${[['', 'all'], ...allAgents.map((a) => [a, a])].map(([v, nm]) => v === (agent ?? '') ? `<b>${esc(nm)}</b>` : `<a href="agents${v ? '?agent=' + encodeURIComponent(v) : ''}">${esc(nm)}</a>`).join(' · ')}</p>`;
-  return `<!doctype html><meta charset="utf-8"><title>Agents · Yamadori</title>${STYLE}
+  const filterBar = v.filter ? (() => {
+    const vals = [...new Set(sections.flatMap((s) => [s.event, ...(Array.isArray(s.items) ? s.items.map((i) => i.event) : [])]).filter(Boolean)
+      .flatMap((ev) => q(`SELECT DISTINCT json_extract(props, ?) AS x FROM events WHERE name = ? AND ${scope}`, `$.${v.filter}`, String(ev)).map((r) => show(r.x))))].filter(Boolean).sort();
+    const link = (x) => `view/${encodeURIComponent(name)}${x ? `?${encodeURIComponent(v.filter)}=${encodeURIComponent(x)}` : ''}`;
+    return `<p>${esc(v.filter)}: ${[['', 'all'], ...vals.map((x) => [x, x])].map(([x, label]) => (x === (pick ?? '') ? `<b>${esc(label)}</b>` : `<a href="${link(x)}">${esc(label)}</a>`)).join(' · ')}</p>`;
+  })() : '';
+  return `<!doctype html><meta charset="utf-8"><title>${esc(show(v.title ?? name))} · Yamadori</title><base href="/">${STYLE}
 <style>svg{display:block;margin:6px 0 2px}.grid{stroke:#eee}.tick{font:11px system-ui;fill:#666}.lbl{font:12px system-ui;fill:#222}.small{font-size:12px}
 .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:#444}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}</style>
-<p><a href="./">← player telemetry</a></p><h1>Agents</h1>${filter}
-<p><span class="big">${done.length ? pct(clean.length, done.length) : '–'}</span> success rate · <span class="big">${clean.length}/${done.length}</span> tasks clean · <span class="big">${mistakes.length}</span> mistakes · <span class="big">${done.length ? (mistakes.length / done.length).toFixed(1) : '–'}</span> per task done</p>
-<p class="muted">${stamp(t0)} to ${stamp(t1)}. A task is clean when it was done with no mistake logged against it (same agent and task). Mistakes not tied to a task count below but not in the rate.</p>
-<h2>Success rate over time</h2>${run.length ? rateSvg : '<p class="muted">No tasks logged yet.</p>'}
-<h2>Mistakes over time, by kind <span class="muted small">(per ${bucketName})</span></h2>${mistakes.length ? perSvg : '<p class="muted">No mistakes logged.</p>'}
-<h2>Every mistake</h2>${mistakes.length ? timeline + '<p class="muted small">Hover a dot for what happened and who caught it.</p>' : ''}
-<h2>Mistakes by kind</h2>${hbars([...kindN].sort((a, b) => b[1] - a[1]), 'Mistakes by kind')}
-<h2>Who caught them</h2>${hbars([...caughtN].sort((a, b) => b[1] - a[1]), 'Who caught the mistakes')}
-<h2>Tasks</h2>${table(['When', 'Agent', 'Task', 'What', 'Outcome', 'Mistakes', 'Clean'], [...tasks].reverse().slice(0, 60).map((t) => [stamp(t.at), t.agent, t.task ?? '', t.what ?? '', t.outcome, t.mistakes, t.clean ? '✓ clean' : t.outcome === 'done' ? '✗ not clean' : '–']))}
-<h2>Mistakes</h2>${table(['When', 'Agent', 'Kind', 'What', 'Caught by', 'Task'], [...mistakes].reverse().slice(0, 100).map((m) => [stamp(m.at), m.agent, m.kind, m.what, m.caught, m.task ?? (m.issue ? '#' + m.issue : '')]))}
-<h2>Mistakes over time (table)</h2>${table(['From', ...shown], per.map((cnt, i) => [stamp(t0 + i * bucket), ...shown.map((k) => cnt.get(k) ?? 0)]).filter((r) => r.slice(1).some((v) => v)))}`;
+<p><a href="./">← player telemetry</a></p><h1>${esc(show(v.title ?? name))}</h1>${filterBar}
+${v.intro ? `<p class="muted">${esc(show(v.intro))}</p>` : ''}<p class="muted small">${stamp(t0)} to ${stamp(t1)}</p>
+${sections.map((s) => `${s.title ? `<h2>${esc(show(s.title))}</h2>` : ''}${(draw[s.type] ?? (() => `<p class="muted">Unknown section type ${esc(show(s.type))}.</p>`))(s)}${s.note ? `<p class="muted small">${esc(show(s.note))}</p>` : ''}`).join('\n')}`;
 }
+const viewNames = () => q(`SELECT DISTINCT json_extract(props, '$.name') AS n, json_extract(props, '$.title') AS t FROM events WHERE name = 'view' AND install = ? ORDER BY n`, AGENT_INSTALL);
 
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
 http.createServer((req, res) => {
@@ -323,9 +322,11 @@ http.createServer((req, res) => {
     } catch (err) { console.error('session page failed:', err.message); res.writeHead(500).end(); }
     return;
   }
-  if (req.method === 'GET' && path === '/agents') {
-    try { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(agentsPage(new URL(req.url ?? '/', 'http://x').searchParams.get('agent') || null)); }
-    catch (err) { console.error('agents page failed:', err.message); res.writeHead(500).end(); }
+  if (req.method === 'GET' && (path === '/agents' || path.startsWith('/view/'))) {
+    try {
+      const url = new URL(req.url ?? '/', 'http://x'), html = viewPage(path === '/agents' ? 'agents' : decodeURIComponent(path.slice(6)), url.searchParams);
+      if (html) res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html); else res.writeHead(404).end('no such view');
+    } catch (err) { console.error('view failed:', err.message); res.writeHead(500).end(); }
     return;
   }
   if (req.method === 'GET' && path === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok'); return; }
