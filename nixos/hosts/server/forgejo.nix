@@ -51,6 +51,7 @@
       gitMinimal
       nodejs_24
       lean4
+      gcc
     ];
   };
 
