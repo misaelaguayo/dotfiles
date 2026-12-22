@@ -4,6 +4,7 @@
 //   POST /v1/events   {install, session, events: [{name, t, props}]}  → 204
 //   GET  /            the dashboard
 //   GET  /session?id= one session, event by event (the pulses as a minute-by-minute table)
+//   GET  /agents      the coding agents: success rate and mistakes over time (?agent= one agent)
 //   GET  /health      ok
 //
 // No IP addresses are stored or logged. Settings come from the environment: PORT (8790), DB (./events.db).
@@ -34,6 +35,9 @@ const NAME = /^[a-z][a-z0-9_]{0,39}$/;
 const MAX_BODY = 512 * 1024, MAX_EVENTS = 500;
 // a crude global limit, so a broken or hostile client cannot fill the disk
 const PER_MINUTE = 600; let windowStart = 0, inWindow = 0;
+// the coding agents log under this one install (scripts/agent-*.mjs in the game repo): never counted as a player
+const AGENT_INSTALL = 'a9e470a0-0000-4000-8000-00000000c1a0';
+const PLAYER = `install != '${AGENT_INSTALL}'`;
 const id = (v) => typeof v === 'string' && /^[0-9a-f-]{8,64}$/i.test(v);
 
 function accept(body) {
@@ -83,9 +87,9 @@ ${table(['Scene (focused minutes)', 'Minutes', 'Share'], [...scenes].sort((a, b)
 }
 
 function dashboard() {
-  const daily = q(`SELECT date(received / 1000, 'unixepoch') AS d, COUNT(DISTINCT install) AS n FROM events GROUP BY d ORDER BY d DESC LIMIT 30`);
+  const daily = q(`SELECT date(received / 1000, 'unixepoch') AS d, COUNT(DISTINCT install) AS n FROM events WHERE ${PLAYER} GROUP BY d ORDER BY d DESC LIMIT 30`);
   const lengths = q(`SELECT json_extract(props, '$.seconds') AS s FROM events WHERE name = 'session_end'`).map((r) => r.s);
-  const installs = q(`SELECT COUNT(DISTINCT install) AS n FROM events`)[0].n;
+  const installs = q(`SELECT COUNT(DISTINCT install) AS n FROM events WHERE ${PLAYER}`)[0].n;
   const funnel = q(`SELECT json_extract(props, '$.id') AS m, COUNT(DISTINCT install) AS n FROM events WHERE name = 'milestone' GROUP BY m ORDER BY n DESC`);
   const money = q(`SELECT (json_extract(props, '$.day') / 28) * 28 AS d, ROUND(AVG(json_extract(props, '$.money'))) AS m, COUNT(DISTINCT install) AS n
                    FROM events WHERE name = 'day' GROUP BY d ORDER BY d LIMIT 60`);
@@ -110,14 +114,15 @@ function dashboard() {
                        MAX(CASE WHEN name = 'frame' THEN json_extract(props, '$.p95') END) AS p95,
                        SUM(CASE WHEN name = 'frame' THEN COALESCE(json_extract(props, '$.slow'), 0) ELSE 0 END) AS slow,
                        SUM(CASE WHEN name = 'error' THEN 1 ELSE 0 END) AS errs
-                       FROM events GROUP BY session ORDER BY MAX(received) DESC LIMIT 25`);
+                       FROM events WHERE ${PLAYER} GROUP BY session ORDER BY MAX(received) DESC LIMIT 25`);
   const kinds = q(`SELECT name, COUNT(*) AS n, COUNT(DISTINCT session) AS s, MAX(received) AS last,
-                   (SELECT props FROM events e2 WHERE e2.name = events.name ORDER BY id DESC LIMIT 1) AS ex FROM events GROUP BY name ORDER BY last DESC`);
+                   (SELECT props FROM events e2 WHERE e2.name = events.name ORDER BY id DESC LIMIT 1) AS ex FROM events WHERE ${PLAYER} GROUP BY name ORDER BY last DESC`);
   const frames = q(`SELECT json_extract(props, '$.scene') AS s, ROUND(AVG(json_extract(props, '$.p50')), 1) AS p50, ROUND(AVG(json_extract(props, '$.p95')), 1) AS p95, COUNT(*) AS n
                     FROM events WHERE name = 'frame' GROUP BY s ORDER BY p95 DESC`);
   return `<!doctype html><meta charset="utf-8"><title>Yamadori telemetry</title>
 ${STYLE}
 <h1>Yamadori telemetry</h1>
+<p><a href="agents">Agents: success rate and mistakes →</a></p>
 <h2>Recent sessions</h2>${sessionsTable(sessions)}
 <h2>Boredom (from the minute pulses)</h2>${boredom()}
 <p><span class="big">${installs}</span> installs · <span class="big">${lengths.length}</span> sessions · median session <span class="big">${Math.round(median(lengths) / 60)} min</span></p>
@@ -179,6 +184,97 @@ ${start ? `<p class="props">session_start: ${esc(start.props)}</p>` : ''}
 <h2>Events</h2><table><tr><th>At</th><th>Event</th><th>Fields</th></tr>${others.map((e) => `<tr><td>${at(e.t)}</td><td>${esc(e.name)}</td><td class="props">${esc(e.props)}</td></tr>`).join('')}</table>`;
 }
 
+/* ---------- /agents: how the coding agents do (agent_task and agent_mistake events, from scripts/agent-*.mjs) ---------- */
+// A task is clean when it was done and no mistake was logged against it (same agent, same task). The success rate is
+// the share of done tasks that were clean. Charts are inline SVG: nothing is loaded from outside.
+const KIND_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2']; // fixed order, never cycled
+const OTHER_COLOR = '#a0a0a0'; // the kinds past the seventh, folded together: neutral, not an eighth hue
+const dayOf = (ms) => new Date(ms).toLocaleDateString('sv-SE');
+function agentsPage(agent) {
+  const load = (name) => q(`SELECT received, session, props FROM events WHERE name = ? AND install = ? ORDER BY received`, name, AGENT_INSTALL)
+    .map((r) => ({ received: r.received, session: r.session, ...JSON.parse(r.props) }))
+    .filter((e) => !agent || e.agent === agent);
+  const allAgents = [...new Set(q(`SELECT DISTINCT json_extract(props, '$.agent') AS a FROM events WHERE install = ? AND name IN ('agent_task', 'agent_mistake')`, AGENT_INSTALL).map((r) => r.a).filter(Boolean))].sort();
+  const mistakes = load('agent_mistake'), tasks = load('agent_task');
+  const keyOf = (e) => `${e.agent}|${e.task ?? (e.issue ? '#' + e.issue : '')}`;
+  const against = new Map(); for (const m of mistakes) if (m.task || m.issue) against.set(keyOf(m), (against.get(keyOf(m)) ?? 0) + 1);
+  for (const t of tasks) { t.mistakes = Math.max(t.mistakes ?? 0, against.get(keyOf(t)) ?? 0); t.clean = t.outcome === 'done' && t.mistakes === 0; }
+  const done = tasks.filter((t) => t.outcome === 'done'), clean = done.filter((t) => t.clean);
+
+  // days from the first event to today, gaps included
+  const first = Math.min(...[...mistakes, ...tasks].map((e) => e.received), Date.now());
+  const days = []; for (let d = new Date(dayOf(first) + 'T12:00:00'); dayOf(d.getTime()) <= dayOf(Date.now()); d.setDate(d.getDate() + 1)) days.push(dayOf(d.getTime()));
+  const rate = days.map((d) => { const ts = done.filter((t) => dayOf(t.received) === d); return { d, n: ts.length, c: ts.filter((t) => t.clean).length }; });
+
+  // kinds: the seven most common get their own colour, the rest are Other
+  const kindN = new Map(); for (const m of mistakes) kindN.set(m.kind, (kindN.get(m.kind) ?? 0) + 1);
+  const ranked = [...kindN].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => k);
+  const shown = ranked.length > 7 ? [...ranked.slice(0, 7), 'other'] : ranked;
+  const slot = (k) => (shown.includes(k) ? k : 'other');
+  const color = (k) => (k === 'other' ? OTHER_COLOR : KIND_COLORS[shown.indexOf(k)]);
+  const caughtN = new Map(); for (const m of mistakes) caughtN.set(m.caught, (caughtN.get(m.caught) ?? 0) + 1);
+
+  const W = 760, H = 240, L = 44, R = 36, T = 12, B = 36, pw = W - L - R, ph = H - T - B;
+  const x = (i) => L + ((i + 0.5) / days.length) * pw; // the middle of each day's band, so nothing sits on an axis
+  const axisX = () => days.map((d, i) => (days.length <= 14 || i % Math.ceil(days.length / 10) === 0 ? `<text x="${x(i)}" y="${H - 14}" text-anchor="middle" class="tick">${d.slice(5)}</text>` : '')).join('');
+  const gridY = (ticks, fmt, y) => ticks.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="tick">${fmt(v)}</text>`).join('');
+
+  // 1. success rate per day (single series: the title names it, no legend)
+  const yR = (v) => T + ph - v * ph;
+  const pts = rate.map((r, i) => (r.n ? { i, v: r.c / r.n, r } : null)).filter(Boolean);
+  const rateSvg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Success rate per day">
+    ${gridY([0, 0.25, 0.5, 0.75, 1], (v) => Math.round(v * 100) + '%', yR)}${axisX()}
+    ${pts.length > 1 ? `<polyline fill="none" stroke="${KIND_COLORS[0]}" stroke-width="2" stroke-linejoin="round" points="${pts.map((p) => `${x(p.i)},${yR(p.v)}`).join(' ')}"/>` : ''}
+    ${pts.map((p) => `<g><title>${p.r.d}: ${p.r.c} of ${p.r.n} tasks clean (${pct(p.r.c, p.r.n)})</title><circle cx="${x(p.i)}" cy="${yR(p.v)}" r="14" fill="transparent"/><circle cx="${x(p.i)}" cy="${yR(p.v)}" r="5" fill="${KIND_COLORS[0]}" stroke="#fff" stroke-width="2"/></g>`).join('')}
+    ${pts.length ? `<text x="${x(pts[pts.length - 1].i) + 9}" y="${yR(pts[pts.length - 1].v) + 4}" class="lbl">${pct(pts[pts.length - 1].r.c, pts[pts.length - 1].r.n)}</text>` : ''}
+  </svg>`;
+
+  // 2. mistakes per day, stacked by kind (2px gaps between segments, rounded top)
+  const perDay = days.map((d) => { const c = new Map(); for (const m of mistakes) if (dayOf(m.received) === d) c.set(slot(m.kind), (c.get(slot(m.kind)) ?? 0) + 1); return c; });
+  const maxDay = Math.max(1, ...perDay.map((c) => [...c.values()].reduce((a, b) => a + b, 0)));
+  const step = Math.max(1, Math.ceil(maxDay / 4)), top = step * Math.ceil(maxDay / step);
+  const yM = (v) => T + ph - (v / top) * ph;
+  const bw = Math.max(6, Math.min(36, (pw / days.length) * 0.6));
+  const bars = perDay.map((c, i) => {
+    let acc = 0; const segs = shown.filter((k) => c.get(k)), out = [];
+    segs.forEach((k, j) => {
+      const n = c.get(k), y0 = yM(acc), y1 = yM(acc + n), h = Math.max(1, y0 - y1 - (j < segs.length - 1 ? 2 : 0)), x0 = x(i) - bw / 2, r = j === segs.length - 1 ? Math.min(4, h / 2) : 0;
+      const d = `M${x0},${y0}V${y0 - h + r}${r ? `Q${x0},${y0 - h} ${x0 + r},${y0 - h}` : ''}H${x0 + bw - r}${r ? `Q${x0 + bw},${y0 - h} ${x0 + bw},${y0 - h + r}` : ''}V${y0}Z`;
+      out.push(`<path d="${d}" fill="${color(k)}"><title>${days[i]}: ${n} ${esc(k)}</title></path>`); acc += n;
+    });
+    return out.join('');
+  }).join('');
+  const legend = shown.map((k) => `<span class="key"><i style="background:${color(k)}"></i>${esc(k)}</span>`).join('');
+  const perDaySvg = `<div class="legend">${legend}</div><svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Mistakes per day by kind">
+    ${gridY(Array.from({ length: top / step + 1 }, (_, k) => k * step), String, yM)}${axisX()}${bars}</svg>`;
+
+  // 3 and 4. totals: horizontal bars, one hue, value labels in text ink
+  const hbars = (entries, label) => {
+    const max = Math.max(1, ...entries.map((e) => e[1])), rowH = 24, h = entries.length * rowH + 8, lw = 170, bwid = 420;
+    return `<svg viewBox="0 0 ${lw + bwid + 60} ${h}" width="${lw + bwid + 60}" height="${h}" role="img" aria-label="${label}">${entries.map(([k, n], i) =>
+      `<g><title>${esc(k)}: ${n}</title><text x="${lw - 8}" y="${i * rowH + 18}" text-anchor="end" class="tick">${esc(k)}</text>
+       <rect x="${lw}" y="${i * rowH + 6}" width="${Math.max(2, (n / max) * bwid)}" height="14" rx="4" fill="${KIND_COLORS[0]}"/>
+       <text x="${lw + Math.max(2, (n / max) * bwid) + 6}" y="${i * rowH + 18}" class="lbl">${n}</text></g>`).join('')}</svg>`;
+  };
+  const kinds = [...kindN].sort((a, b) => b[1] - a[1]), caught = [...caughtN].sort((a, b) => b[1] - a[1]);
+
+  const when = (ms) => esc(new Date(ms).toLocaleString('sv-SE').slice(0, 16));
+  const filter = `<p>Agent: ${[['', 'all'], ...allAgents.map((a) => [a, a])].map(([v, n]) => v === (agent ?? '') ? `<b>${esc(n)}</b>` : `<a href="agents${v ? '?agent=' + encodeURIComponent(v) : ''}">${esc(n)}</a>`).join(' · ')}</p>`;
+  return `<!doctype html><meta charset="utf-8"><title>Agents · Yamadori</title>${STYLE}
+<style>svg{display:block;margin:6px 0 2px}.grid{stroke:#eee}.tick{font:11px system-ui;fill:#666}.lbl{font:12px system-ui;fill:#222}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:#444}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}</style>
+<p><a href="./">← player telemetry</a></p><h1>Agents</h1>${filter}
+<p><span class="big">${done.length ? pct(clean.length, done.length) : '–'}</span> success rate · <span class="big">${clean.length}/${done.length}</span> tasks clean · <span class="big">${mistakes.length}</span> mistakes · <span class="big">${done.length ? (mistakes.length / done.length).toFixed(1) : '–'}</span> per task done</p>
+<p class="muted">A task is clean when it was done with no mistake logged against it (same agent and task). Mistakes not tied to a task count below but not in the rate.</p>
+<h2>Success rate per day</h2>${pts.length ? rateSvg : '<p class="muted">No tasks logged yet.</p>'}
+<h2>Mistakes per day, by kind</h2>${mistakes.length ? perDaySvg : '<p class="muted">No mistakes logged.</p>'}
+<h2>Mistakes by kind</h2>${hbars(kinds, 'Mistakes by kind')}
+<h2>Who caught them</h2>${hbars(caught, 'Who caught the mistakes')}
+<h2>Tasks</h2>${table(['When', 'Agent', 'Task', 'What', 'Outcome', 'Mistakes', 'Clean'], [...tasks].reverse().slice(0, 60).map((t) => [when(t.received), t.agent, t.task ?? '', t.what ?? '', t.outcome, t.mistakes, t.clean ? '✓ clean' : t.outcome === 'done' ? '✗ not clean' : '–']))}
+<h2>Mistakes</h2>${table(['When', 'Agent', 'Kind', 'What', 'Caught by', 'Task'], [...mistakes].reverse().slice(0, 100).map((m) => [when(m.received), m.agent, m.kind, m.what, m.caught, m.task ?? (m.issue ? '#' + m.issue : '')]))}
+<h2>Mistakes per day (table)</h2>${table(['Day', ...shown], days.map((d, i) => [d, ...shown.map((k) => perDay[i].get(k) ?? 0)]))}`;
+}
+
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
 http.createServer((req, res) => {
   const path = (req.url ?? '/').split('?')[0];
@@ -195,6 +291,11 @@ http.createServer((req, res) => {
       const html = id(sid) ? sessionPage(sid) : null;
       if (html) res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html); else res.writeHead(404).end('no such session');
     } catch (err) { console.error('session page failed:', err.message); res.writeHead(500).end(); }
+    return;
+  }
+  if (req.method === 'GET' && path === '/agents') {
+    try { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(agentsPage(new URL(req.url ?? '/', 'http://x').searchParams.get('agent') || null)); }
+    catch (err) { console.error('agents page failed:', err.message); res.writeHead(500).end(); }
     return;
   }
   if (req.method === 'GET' && path === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok'); return; }
