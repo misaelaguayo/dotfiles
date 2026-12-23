@@ -260,6 +260,8 @@ ${start ? `<p class="props">session_start: ${esc(start.props)}</p>` : ''}
 //     stats    items: [{label, event, where, agg: 'count' | 'mean' | 'share', field, unique}]
 //     running  field (a 0/1 or number): its running mean over time, a point per event; tip: [fields]
 //     stack    by: field, counted per time bucket, the 7 commonest values coloured, the rest Other
+//     lines    by: field, one line per value (the 7 commonest, the rest Other), counted per time bucket; share: true
+//              plots each value's share of its bucket instead (a trend that does not grow with the amount of work)
 //     timeline by: field, one row per value, a dot per event; tip: [fields]
 //     bars     by: field, counted
 //     table    cols: [fields], limit
@@ -292,7 +294,7 @@ function viewPage(name, query) {
   const of = (s) => events(s.event, s.where, s.unique);
 
   // one time axis for the whole view: the span of every timed section's events, buckets sized to it (at most 40)
-  const timed = sections.filter((s) => ['running', 'stack', 'timeline'].includes(s.type)).flatMap((s) => of(s).map((e) => e.at));
+  const timed = sections.filter((s) => ['running', 'stack', 'lines', 'timeline'].includes(s.type)).flatMap((s) => of(s).map((e) => e.at));
   const lo0 = timed.length ? Math.min(...timed) : Date.now() - HOUR, hi0 = timed.length ? Math.max(...timed) : Date.now();
   const pad = Math.max(5 * MIN, (hi0 - lo0) * 0.04);
   const steps = [5 * MIN, 15 * MIN, 30 * MIN, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
@@ -339,6 +341,24 @@ function viewPage(name, query) {
         return segs.map((k, j) => { const val = c.get(k), y0 = y(acc), h = Math.max(1, y0 - y(acc + val) - (j < segs.length - 1 ? 2 : 0)), r = j === segs.length - 1 ? Math.min(4, h / 2, bw / 2) : 0; acc += val;
           return `<path d="M${x0},${y0}V${y0 - h + r}${r ? `Q${x0},${y0 - h} ${x0 + r},${y0 - h}` : ''}H${x0 + bw - r}${r ? `Q${x0 + bw},${y0 - h} ${x0 + bw},${y0 - h + r}` : ''}V${y0}Z" fill="${p.color(k)}"><title>${stamp(t0 + i * bucket)}–${hhmm(t0 + (i + 1) * bucket)}: ${val} ${esc(k)}</title></path>`; }).join(''); }).join('');
       return `<p class="muted small">Per ${bucketName}.</p>${legend(p)}<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(show(s.title))}">${gridY(L, Array.from({ length: top / step + 1 }, (_, k) => k * step), String, y)}${axis(X, T + P)}${bars}</svg>`;
+    },
+    // one line per value, so each category's trend reads on its own (owner, 2026-12-23: "line graphs per category so we
+    // can see trends"); buckets with no events of any kind are skipped, so a quiet night is not a drop to zero
+    lines: (s) => {
+      const es = of(s); if (!es.length) return '<p class="muted">Nothing logged yet.</p>';
+      const p = palette(es.map((e) => show(e[s.by]))), L = 44, X = xs(L), H = 240, T = 12, P = H - T - 34, share = s.share === true;
+      const nb = Math.round((t1 - t0) / bucket), per = Array.from({ length: nb }, () => new Map()), tot = new Array(nb).fill(0);
+      for (const e of es) { const i = Math.min(nb - 1, Math.max(0, Math.floor((e.at - t0) / bucket))), k = p.slot(show(e[s.by])); per[i].set(k, (per[i].get(k) ?? 0) + 1); tot[i]++; }
+      const used = tot.map((n, i) => (n ? i : -1)).filter((i) => i >= 0);
+      const val = (k, i) => (share ? (per[i].get(k) ?? 0) / tot[i] : per[i].get(k) ?? 0);
+      const maxV = share ? 1 : Math.max(1, ...used.flatMap((i) => p.shown.map((k) => val(k, i))));
+      const step = share ? 0.25 : Math.max(1, Math.ceil(maxV / 4)), top = share ? 1 : step * Math.ceil(maxV / step), y = (v0) => T + P - (v0 / top) * P;
+      const mid = (i) => X(t0 + (i + 0.5) * bucket), fmt = (v0) => (share ? `${Math.round(v0 * 100)}%` : String(v0));
+      const lines = p.shown.map((k) => { const c = p.color(k), pts = used.map((i) => ({ i, v: val(k, i) }));
+        return `${pts.length > 1 ? `<polyline fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" points="${pts.map((q0) => `${mid(q0.i)},${y(q0.v)}`).join(' ')}"/>` : ''}`
+          + pts.map((q0) => `<g><title>${stamp(t0 + q0.i * bucket)}–${hhmm(t0 + (q0.i + 1) * bucket)}: ${esc(k)} ${share ? `${fmt(q0.v)} of ${tot[q0.i]}` : q0.v}</title><circle cx="${mid(q0.i)}" cy="${y(q0.v)}" r="9" fill="transparent"/><circle cx="${mid(q0.i)}" cy="${y(q0.v)}" r="3.5" fill="${c}"/></g>`).join(''); }).join('');
+      const ticksY = share ? [0, 0.25, 0.5, 0.75, 1] : Array.from({ length: top / step + 1 }, (_, k) => k * step);
+      return `<p class="muted small">Per ${bucketName}${share ? ', each value as a share of that period' : ''}.</p>${legend(p)}<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(show(s.title))}">${gridY(L, ticksY, fmt, y)}${axis(X, T + P)}${lines}</svg>`;
     },
     timeline: (s) => {
       const es = of(s); if (!es.length) return '<p class="muted">Nothing logged yet.</p>';
