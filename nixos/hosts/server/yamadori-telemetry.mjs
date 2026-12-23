@@ -6,14 +6,23 @@
 //   GET  /session?id= one session, event by event (the pulses as a minute-by-minute table)
 //   GET  /view/<name> a dashboard described as data: the latest `view` event of that name (see the views section)
 //   GET  /agents      the same as /view/agents
+//   POST /v1/events/feedback  {install, id, session, t, props: {text, screenshot, state, version, breadcrumbs}} → 204:
+//                     a problem a player reported from the game (#177), its screenshot stored as <id>.jpg in FEEDBACK
+//   GET  /feedback    the reports, newest first;  GET /feedback/<id>.jpg  one report's screenshot
 //   GET  /health      ok
 //
-// No IP addresses are stored or logged. Settings come from the environment: PORT (8790), DB (./events.db).
+// No IP addresses are stored or logged. Settings come from the environment: PORT (8790), DB (./events.db),
+// FEEDBACK (the reports' screenshots; default: a feedback folder next to DB).
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const PORT = Number(process.env.PORT ?? 8790);
-const db = new DatabaseSync(process.env.DB ?? 'events.db');
+const DB = process.env.DB ?? 'events.db';
+const db = new DatabaseSync(DB);
+const SHOTS = process.env.FEEDBACK ?? join(dirname(DB), 'feedback');
+mkdirSync(SHOTS, { recursive: true });
 db.exec(`
   PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS events (
@@ -27,6 +36,18 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS events_name ON events (name, received);
   CREATE INDEX IF NOT EXISTS events_install ON events (install);
+  CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY,         -- the game's id for the report: one sent twice is stored once
+    received INTEGER NOT NULL,   -- server time, ms
+    install TEXT NOT NULL,
+    session TEXT NOT NULL,
+    t INTEGER NOT NULL,          -- client time, ms
+    text TEXT NOT NULL,
+    version TEXT NOT NULL,
+    state TEXT NOT NULL,         -- JSON: place, view, mode, day, time, money, tree, dialog, toasts
+    breadcrumbs TEXT NOT NULL,   -- JSON: the last events before the report
+    shot INTEGER NOT NULL        -- 1 when <id>.jpg was stored
+  );
 `);
 const insert = db.prepare('INSERT INTO events (received, install, session, name, t, props) VALUES (?, ?, ?, ?, ?, ?)');
 
@@ -56,6 +77,50 @@ function accept(body) {
     db.exec('COMMIT');
   } catch (err) { db.exec('ROLLBACK'); console.error('insert failed:', err.message); return 500; }
   return 204;
+}
+
+/* ---------- problem reports (#177) ---------- */
+// The game sends a report at once, on its own, and again at each start until it gets a 2xx (it keeps at most 10).
+// So a duplicate id answers 204, and a full store answers 507: the game keeps the report rather than lose it.
+const MAX_REPORT_BODY = 4 * 1024 * 1024, MAX_REPORTS = 5000, REPORTS_PER_MINUTE = 30;
+const JPEG = /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/;
+let reportWindow = 0, reportsInWindow = 0;
+const insertReport = db.prepare('INSERT OR IGNORE INTO feedback (id, received, install, session, t, text, version, state, breadcrumbs, shot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+function acceptReport(body) {
+  let b; try { b = JSON.parse(body); } catch { return 400; }
+  const p = b?.props;
+  if (!b || !id(b.install) || !id(b.session) || !id(b.id) || typeof b.t !== 'number' || !p || typeof p.text !== 'string' || !p.text.trim()) return 400;
+  if (typeof p.screenshot !== 'string' || (p.screenshot && !JPEG.test(p.screenshot))) return 400;
+  const now = Date.now();
+  if (now - reportWindow > 60_000) { reportWindow = now; reportsInWindow = 0; }
+  if (++reportsInWindow > REPORTS_PER_MINUTE) return 429;
+  if (db.prepare('SELECT 1 FROM feedback WHERE id = ?').get(b.id)) return 204;
+  if (db.prepare('SELECT COUNT(*) AS n FROM feedback').get().n >= MAX_REPORTS) return 507;
+  try {
+    const m = JPEG.exec(p.screenshot);
+    if (m) writeFileSync(join(SHOTS, `${b.id}.jpg`), Buffer.from(m[1], 'base64')); // id() allows only hex and dashes
+    insertReport.run(b.id, now, b.install, b.session, Math.round(b.t), p.text.slice(0, 4000), String(p.version ?? '').slice(0, 40),
+      JSON.stringify(p.state ?? {}).slice(0, 8000), JSON.stringify(Array.isArray(p.breadcrumbs) ? p.breadcrumbs.slice(-20) : []).slice(0, 8000), m ? 1 : 0);
+  } catch (err) { console.error('report failed:', err.message); return 500; }
+  return 204;
+}
+/** GET /feedback: every report, newest first, as Claude and the owner read them. */
+function feedbackPage() {
+  const rows = db.prepare('SELECT * FROM feedback ORDER BY received DESC LIMIT 200').all();
+  const when = (ms) => new Date(ms).toLocaleString('sv-SE').slice(0, 16);
+  const card = (r) => {
+    let s = {}; try { s = JSON.parse(r.state); } catch { /* shown raw below */ }
+    const where = [s.place, s.view, s.mode].filter(Boolean).join(' / '), day = [s.date, s.time].filter(Boolean).join(' · ');
+    return `<tr><td>${esc(when(r.received))}<br><span class="muted">${esc(r.version)}</span><br><a href="session?id=${esc(r.session)}">session</a></td>
+<td>${r.shot ? `<a href="feedback/${esc(r.id)}.jpg"><img src="feedback/${esc(r.id)}.jpg" width="240" alt="screenshot"></a>` : '<span class="muted">no screenshot</span>'}</td>
+<td><p class="report">${esc(r.text)}</p><p class="muted">${esc(where)}${day ? ` · ${esc(day)}` : ''}${s.dialog ? ` · dialog: ${esc(s.dialog)}` : ''}</p>
+<details><summary>state and last events</summary><div class="props">${esc(r.state)}</div><div class="props">${esc(r.breadcrumbs)}</div></details></td></tr>`;
+  };
+  return `<!doctype html><meta charset="utf-8"><title>Reports · Yamadori</title><base href="/">${STYLE}
+<style>.report{white-space:pre-wrap;font-size:15px;margin:0 0 4px}img{border:1px solid #ddd;border-radius:4px;display:block}</style>
+<p><a href="./">← player telemetry</a></p><h1>Problem reports</h1>
+<p class="muted">Sent by players from the game (/ or Report a problem in the pause menu), newest first. Click a screenshot for the full size.</p>
+${rows.length ? `<table><tr><th>Received</th><th>Screenshot</th><th>Report</th></tr>${rows.map(card).join('')}</table>` : '<p class="muted">No reports yet.</p>'}`;
 }
 
 const q = (sql, ...a) => db.prepare(sql).all(...a);
@@ -123,6 +188,7 @@ function dashboard() {
   return `<!doctype html><meta charset="utf-8"><title>Yamadori telemetry</title>
 ${STYLE}
 <h1>Yamadori telemetry</h1>
+<p><a href="feedback">Problem reports (${db.prepare('SELECT COUNT(*) AS n FROM feedback').get().n}) →</a></p>
 ${viewNames().map((r) => `<p><a href="view/${encodeURIComponent(r.n)}">${esc(r.t ?? r.n)} →</a></p>`).join('')}
 <h2>Recent sessions</h2>${sessionsTable(sessions)}
 <h2>Boredom (from the minute pulses)</h2>${boredom()}
@@ -307,11 +373,23 @@ const viewNames = () => q(`SELECT DISTINCT json_extract(props, '$.name') AS n, j
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' };
 http.createServer((req, res) => {
   const path = (req.url ?? '/').split('?')[0];
-  if (req.method === 'OPTIONS' && path === '/v1/events') { res.writeHead(204, cors).end(); return; }
-  if (req.method === 'POST' && path === '/v1/events') {
+  if (req.method === 'OPTIONS' && (path === '/v1/events' || path === '/v1/events/feedback')) { res.writeHead(204, cors).end(); return; }
+  if (req.method === 'POST' && (path === '/v1/events' || path === '/v1/events/feedback')) {
+    const report = path === '/v1/events/feedback', max = report ? MAX_REPORT_BODY : MAX_BODY;
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { res.writeHead(413, cors).end(); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { if (size <= MAX_BODY) res.writeHead(accept(Buffer.concat(chunks).toString('utf8')), cors).end(); });
+    req.on('data', (c) => { size += c.length; if (size > max) { res.writeHead(413, cors).end(); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { if (size <= max) { const body = Buffer.concat(chunks).toString('utf8'); res.writeHead(report ? acceptReport(body) : accept(body), cors).end(); } });
+    return;
+  }
+  if (req.method === 'GET' && path === '/feedback') {
+    try { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(feedbackPage()); }
+    catch (err) { console.error('feedback page failed:', err.message); res.writeHead(500).end(); }
+    return;
+  }
+  const shot = req.method === 'GET' && /^\/feedback\/([0-9a-f-]{8,64})\.jpg$/i.exec(path);
+  if (shot) {
+    const f = join(SHOTS, `${shot[1]}.jpg`);
+    if (existsSync(f)) res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=86400' }).end(readFileSync(f)); else res.writeHead(404).end();
     return;
   }
   if (req.method === 'GET' && path === '/session') {
